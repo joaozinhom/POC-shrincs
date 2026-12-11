@@ -1,9 +1,6 @@
+import os
 import sys
-import types
-
-import pygame as pg
-
-from kruxsim import devices
+from pathlib import Path
 
 POC_ROOT = None
 KRUX_ROOT = None
@@ -13,8 +10,6 @@ KRUX_SOURCE = None
 
 def main(argv=None):
     import argparse
-    import os
-    from pathlib import Path
 
     global POC_ROOT, KRUX_ROOT, KRUX_SIMULATOR, KRUX_SOURCE
     POC_ROOT = Path(__file__).resolve().parents[1]
@@ -32,13 +27,19 @@ def main(argv=None):
     )
     parser.add_argument("--sequence", default="")
     args = parser.parse_args(argv)
-    device_key = "maixpy_" + args.device.replace("-", "_")
-    device = getattr(devices, device_key.upper(), devices.AMIGO)
 
     os.chdir(KRUX_SIMULATOR)
-    sys.path[:0] = [str(KRUX_SIMULATOR), str(KRUX_SOURCE), str(POC_ROOT / "src")]
+    sys.path[:0] = [
+        str(KRUX_SIMULATOR),
+        str(KRUX_SOURCE),
+        str(POC_ROOT / "simulator"),
+        str(POC_ROOT / "src"),
+    ]
+    from kruxsim import devices
     from shrincs_poc.simulator import run
 
+    device_key = "maixpy_" + args.device.replace("-", "_")
+    device = getattr(devices, device_key.upper(), devices.AMIGO)
     run(device, args.sequence)
     return 0
 

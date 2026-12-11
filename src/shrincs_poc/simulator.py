@@ -10,19 +10,43 @@ from .pages import Home, Login, MENU_CONTINUE
 
 class SimulatorApp:
     def __init__(self, device):
-        from . import runtime
+        import runtime
 
         self.ctx = MockContext(device)
         self.board_config = runtime.BOARD_CONFIG
         self.sequence_executor = runtime.SEQUENCE_EXECUTOR
         self.running = True
+        self.error = None
         self.logged_in = False
         self.login = Login(self.ctx, self)
         self.home = Home(self.ctx, self)
         self.current = self.login
         self.splash_shown = False
+        self.shown_error = False
 
     def run(self):
+        try:
+            self._run()
+        except BaseException as error:
+            self.error = error
+            self.stop()
+
+    def handle_key_event(self, key, buttons):
+        self.ctx.input.push_key(key)
+        if key == 13:
+            buttons.buttons_control.enter_event_flag = True
+        elif key == 1073741905:
+            buttons.buttons_control.page_event_flag = True
+        elif key == 1073741906:
+            buttons.buttons_control.page_prev_event_flag = True
+
+    def show_error(self, error):
+        self.error = error
+        self.shown_error = True
+        self.running = False
+        self.ctx.display.draw_centered_text(f"Error\n\n{error}")
+
+    def _run(self):
         while self.running:
             if not self.splash_shown:
                 self.ctx.display.draw_centered_text("SHRINCS POC\nSIMULATOR ONLY")
@@ -31,8 +55,8 @@ class SimulatorApp:
             if result == MENU_CONTINUE:
                 result = None
             if result is None:
-            time.sleep(0.01)
-            continue
+                time.sleep(0.01)
+                continue
             if result == 2:
                 self.stop()
             elif self.current is self.login and self.logged_in:
@@ -52,10 +76,6 @@ class SimulatorApp:
     def unavailable(self):
         self.ctx.display.draw_centered_text("Not implemented yet\n\nNo signer is included.")
         return 0
-
-    def show_error(self, error):
-        self.ctx.display.draw_centered_text("Error\n\n" + str(error))
-        self.ctx.input.wait_for_button()
 
     def show_tree(self, title, labels):
         self.ctx.display.draw_centered_text(title + "\n\n" + " > ".join(labels))
@@ -96,7 +116,7 @@ def run(device, sequence=""):
     import pygame as pg
     from kruxsim import events, devices
 
-    from . import runtime
+    import runtime
 
     krux_root = Path(
         os.environ.get("KRUX_ROOT", Path(__file__).resolve().parents[3] / "krux")
@@ -110,13 +130,18 @@ def run(device, sequence=""):
 
     runtime.initialize(device)
     screen = pg.display.get_surface()
-    from kruxsim.sequence import SequenceExecutor
+    sequence_executor = None
+    if sequence:
+        from kruxsim.sequence import SequenceExecutor
 
-    sequence_executor = SequenceExecutor(sequence) if sequence else None
+        sequence_executor = SequenceExecutor(sequence)
     if sequence_executor:
         runtime.register_sequence_executor(sequence_executor)
 
     app = SimulatorApp(device)
+    if sequence_executor:
+        app.ctx.input.sequence = sequence_executor
+        app.ctx.input.sequence_board_config = app.board_config
     app_thread = __import__("threading").Thread(target=app.run, daemon=True)
     app_thread.start()
     clock = pg.time.Clock()
@@ -132,29 +157,48 @@ def run(device, sequence=""):
                 if event.type == pg.QUIT:
                     app.stop()
                 elif event.type == events.SCREENSHOT_EVENT:
-                    pass
+                    pg.image.save(screen, event.dict["filename"])
                 elif event.type >= pg.USEREVENT:
                     callback = event.dict.get("f")
                     if callback:
                         callback()
                 elif event.type == pg.KEYDOWN:
-                    app.ctx.input.push_key(event.key)
+                    app.handle_key_event(event.key, runtime.BUTTONS)
                 elif event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
-                    app.ctx.input.push_touch(
-                        event.pos[0], event.pos[1], screen.get_size()
-                    )
-                elif event.type == pg.MOUSEBUTTONUP:
-                    app.ctx.input.release_touch()
-            screen.fill((0, 0, 0))
-            surface = app.ctx.display.surface
-            rotated = pg.transform.rotate(surface, 90)
-            scaled = pg.transform.scale(rotated, screen.get_size())
-            screen.blit(scaled, (0, 0))
+                    with app.ctx.display.lock:
+                        if app.ctx.display.viewport.collidepoint(event.pos):
+                            touchscreen = (
+                                runtime.GT911.touch_control
+                                if device == devices.WONDER_K
+                                else runtime.CST816.touch_control
+                                if device == devices.EMBEDFIRE
+                                else runtime.FT6X36.touch_control
+                            )
+                            app.ctx.input.push_touch(
+                                *event.pos,
+                                app.ctx.display.viewport,
+                                runtime.LCD.screen.get_size(),
+                            )
+                            touchscreen.trigger_event()
+            with app.ctx.display.lock:
+                screen.fill((0, 0, 0))
+                surface = app.ctx.display.surface
+                scaled = pg.transform.smoothscale(
+                    surface, (app.ctx.display.width, app.ctx.display.height)
+                )
+                rect = scaled.get_rect(center=screen.get_rect().center)
+                app.ctx.display.viewport = rect
+                case_image = runtime.CASE_IMAGE
+                if case_image is not None:
+                    screen.blit(case_image, case_image.get_rect(center=screen.get_rect().center))
+                screen.blit(scaled, rect)
             pg.display.flip()
     finally:
         app.stop()
         pg.quit()
         gc.collect()
+    if app.error is not None:
+        raise app.error
 
 
 def main(argv=None):

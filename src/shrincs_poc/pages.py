@@ -1,3 +1,5 @@
+import time
+
 from .ui_tree import HOME_LABELS, LOGIN_LABELS, MESSAGE_SOURCE_LABELS, SIGN_LABELS
 
 
@@ -20,6 +22,7 @@ class Menu:
             self.page.app.draw_menu(self.title, self.labels, self.selected)
             action = self.page.ctx.input.next_action()
             if action is None:
+                time.sleep(0.01)
                 continue
             if action == "next":
                 self.selected = (self.selected + 1) % len(self.labels)
@@ -28,8 +31,10 @@ class Menu:
             elif action == "back":
                 return MENU_EXIT
             elif isinstance(action, tuple) and action[0] == "touch":
-                self.selected = min(action[1], len(self.labels) - 1)
-                return self._select()
+                _, selected = action
+                if selected is not None and 0 <= selected < len(self.labels):
+                    self.selected = selected
+                    return self._select()
             elif action == "select":
                 return self._select()
         return MENU_SHUTDOWN

@@ -2,6 +2,7 @@ import importlib
 import os
 import sys
 import types
+from pathlib import Path
 
 import pygame as pg
 
@@ -12,6 +13,11 @@ DEVICE = devices.AMIGO
 BOARD_CONFIG = None
 LCD = None
 SEQUENCE_EXECUTOR = None
+CASE_IMAGE = None
+FT6X36 = None
+GT911 = None
+CST816 = None
+BUTTONS = None
 
 
 MOCK_MODULES = (
@@ -82,16 +88,23 @@ def _install_port_shims():
 
 
 def initialize(device):
-    global DEVICE, BOARD_CONFIG, LCD, SEQUENCE_EXECUTOR
+    global DEVICE, BOARD_CONFIG, LCD, SEQUENCE_EXECUTOR, CASE_IMAGE, FT6X36, GT911, CST816, BUTTONS
     pg.init()
     pg.freetype.init()
     DEVICE = device
     BOARD_CONFIG = register_device(device)
     pg.display.set_mode(devices.WINDOW_SIZES[device], pg.SCALED, 32)
+    CASE_IMAGE = devices.load_image(device)
     pg.display.set_caption("Krux SHRINCS POC Simulator")
     _install_port_shims()
+    poc_src = str(Path(__file__).resolve().parents[1] / "src")
+    if poc_src not in sys.path:
+        sys.path.insert(0, poc_src)
+    from shrincs_poc.qr_decoder import install_qr_decoder
 
     for module_name in MOCK_MODULES:
+        if module_name == "sensor":
+            install_qr_decoder()
         importlib.import_module(f"kruxsim.mocks.{module_name}")
 
     from kruxsim.mocks import buttons, lcd, pmu, sensor, ft6x36, gt911, cst816
@@ -100,9 +113,14 @@ def initialize(device):
     lcd.landscape = False
 
     LCD = lcd
+    BUTTONS = buttons
+    FT6X36 = ft6x36
+    GT911 = gt911
+    CST816 = cst816
     SEQUENCE_EXECUTOR = None
     return {
         "screen": pg.display.get_surface(),
+        "case": CASE_IMAGE,
         "lcd": lcd,
         "buttons": buttons,
         "pmu": pmu,

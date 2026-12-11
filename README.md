@@ -45,7 +45,7 @@ uv run poe test-simple
 uv run poe verify-help
 ```
 
-This currently prepares dependencies only. A POC-specific UI simulator harness is not implemented yet, and Krux's simulator cannot run this standalone scaffold until that adapter/runtime exists. See `simulator/README.md`.
+The POC simulator launcher reuses Krux's `kruxsim` mocks and LCD/font mocks for the standalone menu UI. `pyproject.toml` declares the simulator dependencies (including `PyQRCode` and `pycryptodome`); QR decoding uses OpenCV lazily instead of native ZBar. Run `uv sync`, then `uv run poe simulator-amigo`. See `simulator/README.md` for sequences and input behavior.
 
 ## Host verifier
 

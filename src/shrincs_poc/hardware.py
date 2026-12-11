@@ -1,76 +1,117 @@
 KEY_ACTIONS = {
-    1073741905: "next",
-    1073741903: "next",
-    ord("a"): "next",
-    1073741906: "previous",
-    1073741904: "previous",
-    ord("b"): "previous",
     13: "select",
-    32: "select",
+    1073741905: "next",
+    1073741906: "previous",
+    1073741904: "back",
     27: "back",
 }
 
 
+def _surface_locked(method):
+    def wrapper(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def window_to_lcd(position, viewport, lcd_size):
+    screen_x, screen_y = position
+    left, top, width, height = viewport
+    lcd_width, lcd_height = lcd_size
+    lcd_x = round((screen_x - left) * lcd_width / width)
+    lcd_y = round((screen_y - top) * lcd_height / height)
+    if not (0 <= screen_x - left < width and 0 <= screen_y - top < height):
+        return None
+    return lcd_x, lcd_y
+
+
+def menu_row_index(y, row_bounds):
+    for index, (top, bottom) in enumerate(row_bounds):
+        if top <= y < bottom:
+            return index
+    return None
+
+
+def _viewport_tuple(viewport):
+    if hasattr(viewport, "left"):
+        return viewport.left, viewport.top, viewport.width, viewport.height
+    if len(viewport) == 2:
+        return 0, 0, viewport[0], viewport[1]
+    return viewport
+
+
 class Display:
     def __init__(self):
-        import pygame as pg
+        import threading
+        import runtime
 
-        self.width = 240
-        self.height = 320
-        self.surface = pg.Surface((self.width, self.height))
-        self.font = pg.freetype.SysFont("Menlo", 14)
+        self.lock = threading.RLock()
+        self.width = runtime.LCD.width()
+        self.height = runtime.LCD.height()
+        self.surface = runtime.LCD.screen
+        self.menu_row_bounds = []
+        self.viewport = None
 
+    @_surface_locked
     def clear(self):
-        self.surface.fill((0, 0, 0))
-        self._refresh()
+        import runtime
 
+        runtime.LCD.clear(0x0000)
+
+    @_surface_locked
     def draw_centered_text(self, text):
-        self.clear()
+        import runtime
+        from kruxsim import devices
+
+        lcd = runtime.LCD
+        board = runtime.BOARD_CONFIG
+        font = devices.load_font(board["type"])[0]
+        self.surface.fill((0, 0, 0))
         lines = str(text).splitlines() or [""]
-        y = max(8, (self.height - len(lines) * 20) // 2)
+        line_height = font.get_sized_height()
+        y = max(8, (self.height - len(lines) * line_height) // 2)
         for line in lines:
-            rendered, _ = self.font.render(line, (240, 240, 240))
+            rendered, _ = font.render(line, lcd.rgb565torgb888(0xFFFF))
             x = max(4, (self.width - rendered.get_width()) // 2)
             self.surface.blit(rendered, (x, y))
-            y += 20
+            y += line_height
         self._refresh()
 
+    @_surface_locked
     def draw_menu(self, title, labels, selected):
-        from . import runtime
+        import runtime
+        import pygame as pg
+        from kruxsim import devices
 
         lcd = runtime.LCD
         board = runtime.BOARD_CONFIG
         width, height = self.width, self.height
         font_width, font_height = board["krux"]["display"]["font"]
         padding = max(font_height // 2, 4)
-        max_chars = max(1, (width - 12) // max(font_width, 1))
-        entries = [(index, self._wrap(label, max_chars)) for index, label in enumerate(labels)]
-        row_height = font_height + max(2, font_height // 2)
-        content_height = sum(len(lines) * row_height for _, lines in entries)
-        start_y = max(font_height * 2 + padding, (height - content_height) // 2)
-        selected_center = start_y + sum(
-            len(lines) * row_height for index, lines in entries if index < selected
-        ) + len(entries[selected][1]) * row_height // 2
-        viewport_top = max(font_height * 2 + padding, selected_center - (height // 2))
-        y = start_y - viewport_top
-        background = lcd.rgb565torgb888(0x0000)
-        for index, lines in entries:
-            foreground = lcd.rgb565torgb888(0xFFFF)
-            row_background = lcd.rgb565torgb888(0xE0B2 if index == selected else 0x0000)
-            for line in lines:
-                rendered, _ = runtime.load_font(board["type"])[0].render(
-                    line, foreground, row_background
-                )
-                x = max(padding, (width - rendered.get_width()) // 2)
-                self.surface.blit(rendered, (x, y))
-                y += row_height
+        menu_top = font_height * 2
+        menu_height = max(1, height - menu_top - padding)
+        row_height = menu_height / max(len(labels), 1)
+        self.menu_row_bounds = []
+        self.surface.fill((0, 0, 0))
+        font = devices.load_font(board["type"])[0]
         if title:
-            title_text, _ = runtime.load_font(board["type"])[0].render(
-                title, lcd.rgb565torgb888(0xFF07), background
-            )
+            title_text, _ = font.render(title, lcd.rgb565torgb888(0xFF07))
             self.surface.blit(
                 title_text, (max(0, (width - title_text.get_width()) // 2), padding)
             )
+        for index, label in enumerate(labels):
+            top = int(menu_top + index * row_height)
+            bottom = int(menu_top + (index + 1) * row_height)
+            self.menu_row_bounds.append((top, bottom))
+            color = lcd.rgb565torgb888(0xE0B2 if index == selected else 0x0000)
+            pg.draw.rect(self.surface, color, (0, top, width, max(1, bottom - top)))
+            text = self._wrap(label, max(1, (width - 12) // max(font_width, 1)))
+            text_y = top + max(1, (bottom - top - len(text) * font_height) // 2)
+            for line in text:
+                rendered, _ = font.render(line, lcd.rgb565torgb888(0xFFFF))
+                self.surface.blit(rendered, (padding, text_y))
+                text_y += font_height
         self._refresh()
 
     @staticmethod
@@ -90,53 +131,69 @@ class Display:
         return lines or [""]
 
     def _refresh(self):
-        import pygame as pg
-        from kruxsim import events
-
-        pg.event.post(pg.event.Event(events.LCD_DISPLAY_EVENT, {"f": lambda: None}))
+        return None
 
 
 class MockInput:
-    def __init__(self, device):
+    def __init__(self, device, display=None):
         self.device = device
+        self.display = display
         self.keys = []
         self.touch = None
+        self.sequence = None
+        self.sequence_board_config = None
         self.width = 240
         self.height = 320
 
     def push_key(self, key):
-        self.keys.append(key)
+        if key in KEY_ACTIONS:
+            self.keys.append(KEY_ACTIONS[key])
 
-    def push_touch(self, x, y, window_size):
-        py_x, py_y = window_size
-        x = int(x * self.width / max(py_x, py_y))
-        y = int(y * self.height / min(py_x, py_y))
-        self.touch = (x, y)
+    def push_touch(self, x, y, viewport, lcd_size):
+        point = window_to_lcd((x, y), _viewport_tuple(viewport), lcd_size)
+        if point is not None:
+            self.touch = point
 
     def release_touch(self):
         pass
 
     def next_action(self):
         if self.keys:
-            key = self.keys.pop(0)
-            if key in KEY_ACTIONS:
-                return KEY_ACTIONS[key]
+            return self.keys.pop(0)
         if self.touch is not None:
             _, y = self.touch
             self.touch = None
-            return "touch", self._row_from_touch(y=y)
+            if self.display is None:
+                return None
+            row = menu_row_index(y, self.display.menu_row_bounds)
+            return ("touch", row) if row is not None else None
+        if self.sequence is not None:
+            return self.sequence_action(
+                self.sequence, self.sequence_board_config
+            )
         return None
 
     def sequence_action(self, sequence, board_config):
+        if self.display is None:
+            return None
         if sequence and sequence.touch_pos:
-            x, y = sequence.touch_pos
+            x, y = int(sequence.touch_pos[0]), int(sequence.touch_pos[1])
             width = board_config["lcd"]["width"]
             height = board_config["lcd"]["height"]
             sequence.touch_pos = None
-            return "touch", self._row_from_touch(x, y, width, height)
+            row = menu_row_index(
+                x if height > width else y, self.display.menu_row_bounds
+            )
+            return ("touch", row) if row is not None else None
         if sequence and sequence.key is not None:
             key = sequence.key
             sequence.key = None
+            if isinstance(key, str):
+                key = {
+                    "BUTTON_A": 13,
+                    "BUTTON_B": 1073741905,
+                    "BUTTON_C": 1073741906,
+                }.get(key)
             return KEY_ACTIONS.get(key)
         return None
 
@@ -146,16 +203,17 @@ class MockInput:
             if action is not None:
                 return action
 
-    @staticmethod
-    def _row_from_touch(x=0, y=0, width=240, height=320):
-        portrait_y = x if width > height else y
-        return min(5, max(0, (portrait_y - 30) // 40))
-
-
 class MockContext:
     def __init__(self, device):
         self.display = Display()
-        self.input = MockInput(device)
+        self.input = MockInput(device, self.display)
+
+
+def dispatch_touch(position, viewport, lcd_size, input_device):
+    if not viewport.collidepoint(position):
+        return False
+    input_device.push_touch(*position, viewport, lcd_size)
+    return True
 
 
 def initialize_display(device):
