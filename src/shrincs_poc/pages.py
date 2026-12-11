@@ -1,5 +1,3 @@
-import time
-
 from .ui_tree import HOME_LABELS, LOGIN_LABELS, MESSAGE_SOURCE_LABELS, SIGN_LABELS
 
 
@@ -22,7 +20,6 @@ class Menu:
             self.page.app.draw_menu(self.title, self.labels, self.selected)
             action = self.page.ctx.input.next_action()
             if action is None:
-                time.sleep(0.01)
                 continue
             if action == "next":
                 self.selected = (self.selected + 1) % len(self.labels)
@@ -42,7 +39,8 @@ class Menu:
         if callback is not None:
             try:
                 self.page.ctx.display.clear()
-                return callback()
+                result = callback()
+                return MENU_CONTINUE if result is None else result
             except Exception as error:
                 self.page.app.show_error(error)
         return MENU_CONTINUE

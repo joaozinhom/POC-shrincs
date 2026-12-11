@@ -50,6 +50,17 @@ class SimulatorUiTests(unittest.TestCase):
         self.assertEqual(menu.run(), 0)
         page.app.unavailable.assert_not_called()
 
+    def test_up_and_down_keys_select_krux_button_events(self):
+        from shrincs_poc.hardware import MockInput
+
+        controls = MockInput("maixpy_amigo")
+        controls.push_key(1073741905)
+        self.assertEqual(controls.next_action(), "next")
+        controls.push_key(1073741906)
+        self.assertEqual(controls.next_action(), "previous")
+        controls.push_key(13)
+        self.assertEqual(controls.next_action(), "select")
+
 
 if __name__ == "__main__":
     unittest.main()

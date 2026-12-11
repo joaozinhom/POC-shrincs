@@ -1,10 +1,20 @@
-import pygame as pg
-
-from kruxsim import devices, events
+KEY_ACTIONS = {
+    1073741905: "next",
+    1073741903: "next",
+    ord("a"): "next",
+    1073741906: "previous",
+    1073741904: "previous",
+    ord("b"): "previous",
+    13: "select",
+    32: "select",
+    27: "back",
+}
 
 
 class Display:
     def __init__(self):
+        import pygame as pg
+
         self.width = 240
         self.height = 320
         self.surface = pg.Surface((self.width, self.height))
@@ -80,22 +90,13 @@ class Display:
         return lines or [""]
 
     def _refresh(self):
+        import pygame as pg
+        from kruxsim import events
+
         pg.event.post(pg.event.Event(events.LCD_DISPLAY_EVENT, {"f": lambda: None}))
 
 
 class MockInput:
-    KEY_ACTIONS = {
-        pg.K_DOWN: "next",
-        pg.K_RIGHT: "next",
-        pg.K_a: "next",
-        pg.K_UP: "previous",
-        pg.K_LEFT: "previous",
-        pg.K_b: "previous",
-        pg.K_RETURN: "select",
-        pg.K_SPACE: "select",
-        pg.K_ESCAPE: "back",
-    }
-
     def __init__(self, device):
         self.device = device
         self.keys = []
@@ -116,33 +117,34 @@ class MockInput:
         pass
 
     def next_action(self):
-        from . import runtime
-
-        sequence = runtime.SEQUENCE_EXECUTOR
-        if sequence and sequence.touch_pos:
-            x, y = sequence.touch_pos
-            max_x, max_y = runtime.BOARD_CONFIG["lcd"]["width"], runtime.BOARD_CONFIG["lcd"]["height"]
-            sequence.touch_pos = None
-            return "touch", self._row_from_touch(x, y, max_x, max_y)
-        if sequence and sequence.key is not None:
-            key = sequence.key
-            sequence.key = None
-            if key in (pg.K_DOWN, pg.K_RIGHT):
-                return "next"
-            if key in (pg.K_UP, pg.K_LEFT):
-                return "previous"
-            if key == pg.K_RETURN:
-                return "select"
-
         if self.keys:
             key = self.keys.pop(0)
-            if key in self.KEY_ACTIONS:
-                return self.KEY_ACTIONS[key]
+            if key in KEY_ACTIONS:
+                return KEY_ACTIONS[key]
         if self.touch is not None:
             _, y = self.touch
             self.touch = None
             return "touch", self._row_from_touch(y=y)
         return None
+
+    def sequence_action(self, sequence, board_config):
+        if sequence and sequence.touch_pos:
+            x, y = sequence.touch_pos
+            width = board_config["lcd"]["width"]
+            height = board_config["lcd"]["height"]
+            sequence.touch_pos = None
+            return "touch", self._row_from_touch(x, y, width, height)
+        if sequence and sequence.key is not None:
+            key = sequence.key
+            sequence.key = None
+            return KEY_ACTIONS.get(key)
+        return None
+
+    def wait_for_button(self):
+        while True:
+            action = self.next_action()
+            if action is not None:
+                return action
 
     @staticmethod
     def _row_from_touch(x=0, y=0, width=240, height=320):
@@ -157,6 +159,9 @@ class MockContext:
 
 
 def initialize_display(device):
+    import pygame as pg
+    from kruxsim import devices
+
     pg.display.set_mode(
         devices.WINDOW_SIZES.get(device, devices.WINDOW_SIZES[devices.AMIGO]),
         pg.SCALED,

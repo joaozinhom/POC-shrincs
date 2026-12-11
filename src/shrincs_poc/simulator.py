@@ -1,16 +1,20 @@
 import gc
+import os
+import sys
 import time
-
-from kruxsim import devices
-from kruxsim import events
+from pathlib import Path
 
 from .hardware import MockContext
-from .pages import Home, Login
+from .pages import Home, Login, MENU_CONTINUE
 
 
 class SimulatorApp:
     def __init__(self, device):
+        from . import runtime
+
         self.ctx = MockContext(device)
+        self.board_config = runtime.BOARD_CONFIG
+        self.sequence_executor = runtime.SEQUENCE_EXECUTOR
         self.running = True
         self.logged_in = False
         self.login = Login(self.ctx, self)
@@ -22,9 +26,13 @@ class SimulatorApp:
         while self.running:
             if not self.splash_shown:
                 self.ctx.display.draw_centered_text("SHRINCS POC\nSIMULATOR ONLY")
-                time.sleep(0.3)
                 self.splash_shown = True
             result = self.current.run()
+            if result == MENU_CONTINUE:
+                result = None
+            if result is None:
+            time.sleep(0.01)
+            continue
             if result == 2:
                 self.stop()
             elif self.current is self.login and self.logged_in:
@@ -38,22 +46,20 @@ class SimulatorApp:
 
     def shutdown(self):
         self.ctx.display.draw_centered_text("Shutting down")
-        time.sleep(0.25)
         self.stop()
         return 2
 
     def unavailable(self):
         self.ctx.display.draw_centered_text("Not implemented yet\n\nNo signer is included.")
-        time.sleep(0.7)
         return 0
 
     def show_error(self, error):
         self.ctx.display.draw_centered_text("Error\n\n" + str(error))
-        time.sleep(1.0)
+        self.ctx.input.wait_for_button()
 
     def show_tree(self, title, labels):
         self.ctx.display.draw_centered_text(title + "\n\n" + " > ".join(labels))
-        time.sleep(1.0)
+        self.ctx.input.wait_for_button()
 
     def show_preview(self):
         from .pages import Preview
@@ -86,10 +92,21 @@ class SimulatorApp:
         self.ctx.display.draw_menu(title, labels, selected)
 
 
-def run(device=devices.AMIGO, sequence=""):
+def run(device, sequence=""):
     import pygame as pg
+    from kruxsim import events, devices
 
     from . import runtime
+
+    krux_root = Path(
+        os.environ.get("KRUX_ROOT", Path(__file__).resolve().parents[3] / "krux")
+    )
+    krux_simulator = krux_root / "simulator"
+    krux_source = krux_root / "src"
+    if not (krux_simulator / "kruxsim").is_dir() or not (krux_source / "krux").is_dir():
+        raise RuntimeError("Krux simulator/runtime checkout not found; set KRUX_ROOT")
+    os.chdir(krux_simulator)
+    sys.path[:0] = [str(krux_simulator), str(krux_source)]
 
     runtime.initialize(device)
     screen = pg.display.get_surface()
@@ -142,6 +159,8 @@ def run(device=devices.AMIGO, sequence=""):
 
 def main(argv=None):
     import argparse
+
+    from kruxsim import devices
 
     parser = argparse.ArgumentParser(description="Run the standalone SHRINCS POC simulator")
     parser.add_argument(

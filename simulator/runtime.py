@@ -1,7 +1,7 @@
 import importlib
+import os
 import sys
 import types
-import os
 
 import pygame as pg
 
@@ -94,11 +94,23 @@ def initialize(device):
     for module_name in MOCK_MODULES:
         importlib.import_module(f"kruxsim.mocks.{module_name}")
 
-    from kruxsim.mocks import buttons, lcd
+    from kruxsim.mocks import buttons, lcd, pmu, sensor, ft6x36, gt911, cst816
+    lcd.screen = pg.Surface((lcd.HEIGHT, lcd.WIDTH)).convert()
+    lcd.portrait = True
+    lcd.landscape = False
 
     LCD = lcd
     SEQUENCE_EXECUTOR = None
-    return {"screen": pg.display.get_surface(), "lcd": lcd, "buttons": buttons}
+    return {
+        "screen": pg.display.get_surface(),
+        "lcd": lcd,
+        "buttons": buttons,
+        "pmu": pmu,
+        "sensor": sensor,
+        "ft6x36": ft6x36,
+        "gt911": gt911,
+        "cst816": cst816,
+    }
 
 
 def register_sequence_executor(sequence_executor):
