@@ -1,0 +1,49 @@
+[project]
+name = "krux-shrincs-poc"
+version = "0.1.0"
+description = "Standalone SHRINCS research POC using Krux simulator dependencies"
+requires-python = ">=3.11.5, <3.13"
+dependencies = [
+    "embit",
+    "uUR",
+    "numpy>=2.4.3,<3",
+    "opencv-python>=4.13.0.92,<5",
+    "Pillow>=12.2.0,<13",
+    "pygame>=2.6.1,<3",
+    "pyzbar>=0.1.9,<1",
+]
+
+[dependency-groups]
+dev = [
+    "black>=26.3.1,<27",
+    "pytest>=9.0.2,<10",
+    "pytest-mock>=3.15.1,<4",
+    "poethepoet>=0.42.1,<1",
+]
+
+[tool.uv]
+package = false
+required-version = ">=0.13.6"
+
+[tool.uv.sources]
+embit = { path = "../krux/vendor/embit", editable = true }
+uUR = { path = "../krux/firmware/MaixPy/components/micropython/port/src/bc-ur" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.poe.tasks]
+test-simple = "pytest --cache-clear ./tests"
+test.ref = "test-simple"
+verify-help = "python tools/verify_shrincs.py --help"
+simulator = "python simulator/launch.py --device amigo"
+simulator-amigo = "python simulator/launch.py --device amigo"
+simulator-m5stickv = "python simulator/launch.py --device m5stickv"
+simulator-dock = "python simulator/launch.py --device dock"
+simulator-yahboom = "python simulator/launch.py --device yahboom"
+simulator-cube = "python simulator/launch.py --device cube"
+simulator-wonder-mv = "python simulator/launch.py --device wonder-mv"
+simulator-wonder-k = "python simulator/launch.py --device wonder-k"
+simulator-tzt = "python simulator/launch.py --device tzt"
+simulator-embed-fire = "python simulator/launch.py --device embed-fire"

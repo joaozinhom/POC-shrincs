@@ -1,0 +1,120 @@
+import hashlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "tools/verify_shrincs.py"
+
+
+class VerifyCliTests(unittest.TestCase):
+    def run_cli(
+        self,
+        reference_source,
+        message=b"hello",
+        context_hex="63",
+        public_key_hex="11" * 48,
+        signature=b"\xff" + bytes(5776),
+    ):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            reference = temp / "shrincs.py"
+            message_path = temp / "message.bin"
+            signature_path = temp / "signature.bin"
+            reference.write_text(reference_source, encoding="utf-8")
+            message_path.write_bytes(message)
+            signature_path.write_bytes(signature)
+            expected_hash = hashlib.sha256(reference_source.encode()).hexdigest()
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "--message",
+                    str(message_path),
+                    "--context-hex",
+                    context_hex,
+                    "--public-key-hex",
+                    public_key_hex,
+                    "--signature",
+                    str(signature_path),
+                    "--reference",
+                    str(reference),
+                    "--expected-reference-sha256",
+                    expected_hash,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    def test_valid_result_and_exact_input_bytes(self):
+        reference = (
+            "def shrincs_verify(message, signature, ctx, public_key):\n"
+            "    return (message == b'hello' and len(signature) == 5777 and "
+            "ctx == b'c' and public_key == bytes.fromhex('11' * 48))\n"
+        )
+        result = self.run_cli(reference)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("VALID", result.stdout)
+        self.assertIn("reference_sha256=", result.stdout)
+
+    def test_invalid_result(self):
+        reference = "def shrincs_verify(message, signature, ctx, public_key):\n    return False\n"
+        result = self.run_cli(reference)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("INVALID", result.stdout)
+
+    def test_bad_public_key_rejected_before_reference_call(self):
+        reference = (
+            "def shrincs_verify(message, signature, ctx, public_key):\n"
+            "    raise AssertionError('must not be called')\n"
+        )
+        result = self.run_cli(reference, public_key_hex="11")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("exactly 48 bytes", result.stderr)
+
+    def test_reference_hash_mismatch_fails_closed(self):
+        source = "def shrincs_verify(message, signature, ctx, public_key):\n    return True\n"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            reference = temp / "shrincs.py"
+            message = temp / "message"
+            signature = temp / "signature"
+            reference.write_text(source, encoding="utf-8")
+            message.write_bytes(b"hello")
+            signature.write_bytes(b"\xff" + bytes(5776))
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "--message",
+                    str(message),
+                    "--context-hex",
+                    "63",
+                    "--public-key-hex",
+                    "11" * 48,
+                    "--signature",
+                    str(signature),
+                    "--reference",
+                    str(reference),
+                    "--expected-reference-sha256",
+                    "0" * 64,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("SHA-256 mismatch", result.stderr)
+
+    def test_bad_stateless_signature_length_rejected(self):
+        reference = "def shrincs_verify(message, signature, ctx, public_key):\n    return True\n"
+        result = self.run_cli(reference, signature=b"\xff" + bytes(5775))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("exactly 5777 bytes", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
