@@ -37,16 +37,21 @@ This is a proposed SHRINCS-only adaptation, not a byte-for-byte copy of the full
 
 ## Development environment
 
-The project pins Python 3.12.15 and declares Krux's simulator Python dependencies as default dependencies, so `uv sync` installs the test and simulator dependency sets without an extra flag. Commands:
+The project pins Python 3.12.15 and declares all test, CLI, and Krux simulator dependencies in `pyproject.toml` (verified against `uv.lock`). Commands via Poe:
 
 ```text
 uv sync
 uv run --no-sync poe test-simple
+uv run --no-sync poe test-unit
+uv run --no-sync poe test-emulator-guardrails
 uv run --no-sync poe verify-help
 uv run --no-sync poe emulator-all
+uv run --no-sync poe check-all
 ```
 
-The POC simulator launcher reuses Krux's `kruxsim` mocks and LCD/font mocks for the standalone menu UI. `pyproject.toml` declares the simulator dependencies (including `PyQRCode` and `pycryptodome`); QR decoding uses OpenCV lazily instead of native ZBar. Run `uv sync`, then `uv run poe simulator-amigo`. See `simulator/README.md` for sequences and input behavior.
+Individual emulator suites are exposed as `emulator-wp0`, `emulator-wp1`, `emulator-sha256`, `emulator-wp2`, `emulator-wp3`, `emulator-wp4`, `emulator-wp5`, and `emulator-calibrate-check`.
+
+The POC simulator launcher reuses Krux's `kruxsim` mocks and LCD/font mocks for the standalone menu UI. `pyproject.toml` declares the simulator dependencies (including `PyQRCode` and `pycryptodome`); QR decoding uses OpenCV lazily instead of native ZBar. Run `uv sync`, then `uv run --no-sync poe simulator-amigo`. See `simulator/README.md` for sequences and input behavior.
 
 ## Host verifier
 
@@ -66,18 +71,20 @@ The default expected reference SHA-256 is the approved baseline `b633a58f...` (u
 
 ## K210 full-system emulator (Renode)
 
-Separate from the Python/pygame UI simulator in `simulator/`, `emulator/` runs real compiled RV64 binaries on pinned Renode 1.17.1 against a custom K210 SoC platform (`emulator/renode/platforms/k210_soc.repl`) and custom C# peripheral models derived from `kendryte-standalone-sdk` (`02576ba6...`):
+Separate from the Python/pygame UI simulator in `simulator/`, `emulator/` runs real compiled RV64 binaries on pinned Renode 1.17.1 against custom K210 SoC and board platforms (`k210_soc.repl`, `k210_amigo.repl`) and 15 custom C# peripheral models derived from `kendryte-standalone-sdk` (`02576ba6...`) and Krux MaixPy/Kboot sources:
 
-- **Implemented now:**
-  - Real K210 SRAM map and uncached aliases: 6 MiB general SRAM (`0x80000000` / `0x40000000`), 2 MiB AI SRAM (`0x80600000` / `0x40600000`), 128 KiB Boot ROM (`0x88000000`), `0x0` unmapped (strict `ThrowException` traps NULL dereferences), 8 MHz CLINT (`CLINT_CLOCK_DIV = 50`), 65-source PLIC, `UARTHS`.
-  - `K210Sysctl` (`0x50440000`): PLL0/1/2 lock, clock selectors/enables, thresholds, and `peri_reset` peripheral reset hooks.
-  - `K210Sha256` (`0x502C0000`): pure C# FIPS 180-4 512-bit block compression over `sha_data_in1` (no host crypto library bypass), supporting SDK `sha256_init`, Krux MaixPy `sha256_quick_init`, dynamic `sha256_update_length`, and `SYSCTL` reset isolation.
-  - Automated suites: WP0 (`emulator-wp0`), WP1 (`emulator-wp1`), and SHA-256 KATs + RV64-compiled `src/shrincs_core/primitives.c` `shrincs_f()` (`emulator-sha256`), runnable together via `uv run --no-sync poe emulator-all` or `bash emulator/tests/run_all.sh`.
-- **Upcoming features (WP2 to WP6):**
-  - WP2: `FPIOA`, `SPI3` + W25QXX SPI flash, `DMAC`, `RTC`, `WDT0/1`, `GPIOHS`/`GPIO`, `UART1..3`, `TIMER0..2` to boot a real MaixPy ELF.
-  - WP3-WP4: `AES`, SD card, LCD/framebuffer, board input, and Kboot A/B boot of an unmodified Krux firmware image.
-  - WP5-WP6: full SHRINCS RV64 workload harness and physical K210 `mcycle` calibration.
-- **Timing caveat:** Renode virtual time and RV64 `minstret`/MMIO counts are exact within the functional model, not physical K210 wall-clock seconds. Hardware latency claims remain blocked until WP6 calibration on a physical K210.
+- **Implemented and verified now (WP0 through WP6 tooling):**
+  - **WP0 & WP1 (SoC foundation):** real 6 MiB general SRAM (`0x80000000`/`0x40000000`), 2 MiB AI SRAM (`0x80600000`/`0x40600000`), 128 KiB Boot ROM (`0x88000000`), `0x0` unmapped (strict `ThrowException` traps NULL dereferences), 8 MHz CLINT (`CLINT_CLOCK_DIV = 50`), 65-source PLIC, `UARTHS`, `K210Sysctl`, deterministic traces, and mid-op snapshot/restore verification.
+  - **WP2 (MaixPy boot peripherals):** `K210Fpioa`, `K210Gpiohs`, `K210Gpio`, `K210Rtc`, `K210Wdt` (`WDT0/1`), `K210Timer` (`TIMER0/1/2`), `K210Uart` (`UART1/2/3`), `K210Dmac` (6-ch AXI DMAC), `K210Spi` (`SPI0/1/3`), and `K210W25qxxFlash` (16 MiB SPI NOR flash on SPI3 CS0).
+  - **WP3 (Crypto & Amigo board):** pure C# `K210Sha256` (FIPS 180-4 + `sha256_quick_init` + `sha256_update_length`) and pure C# `K210Aes` (FIPS 197 AES-128/192/256 ECB/CBC + SP 800-38D GCM/GHASH + Krux 4-byte KEF tag in `gcm_out_tag[3]`) with zero host crypto library bypass, `K210SdCard` (SPI1 CS0), and `K210Lcd` (SPI0 CS0 320x480 RGB565 framebuffer with GPIOHS pin 2 DCX).
+  - **WP4 (Kboot A/B boot):** stage1 loader at `BOOTHI_SRAM_ADDR = 0x805E0000` verifying dual-slot Kboot flash images (`0x4000`/`0x5000` config sectors, `MAGIC_ID 0x5AA5D0CD`, Slot A `0x00080000`, Slot B `0x00390000`) via `K210Sha256`, tested across healthy Slot A boot, 1-byte Slot A corruption fallback to Slot B, and dual-corrupt safe halt.
+  - **WP5 & WP6 (SHRINCS RV64 benchmarks & calibration framework):** deterministic RV64 SHRINCS benchmark harness (`F_102B`, `H_118B`, `T32_598B`, `T35_646B` across `hw_init`, `hw_quick`, `sw_sha256`), JSON schemas, physical K210 `mcycle` probe (`hw_probe.c`), and WP6 correlation CLI (`emulator/benchmarks/calibrate.py`).
+  - Run all 7 Renode suites via `uv run --no-sync poe emulator-all` or `bash emulator/tests/run_all.sh`.
+- **Remaining open items:**
+  - Upstream RISC-V Architectural Certification Tests (ACT) for formal WP1 ISA certification.
+  - `I2C`, touch (`FT6X36`/`GT911`/`CST816`), and `PMU` (`AXP173`/`AXP192`) if needed to boot an unmodified Docker-built MaixPy/Krux firmware binary interactively.
+  - Physical K210 `mcycle` capture using `hw_probe.c` so `calibrate.py` can move WP6 from `uncalibrated_no_hardware_data` to `calibrated`.
+- **Timing caveat:** Renode virtual time and RV64 `minstret`/MMIO counts are exact within the functional model, not physical K210 wall-clock seconds. `calibrate.py` explicitly sets `timing_claim_allowed = false` until physical K210 hardware data is supplied.
 
 See `emulator/README.md` and `docs/k210-emulator-plan.md` for details.
 
@@ -85,13 +92,15 @@ See `emulator/README.md` and `docs/k210-emulator-plan.md` for details.
 
 Key paths in this repository:
 
-- `emulator/` - Renode K210 full-system emulator (`README.md`, `renode/platforms/k210_soc.repl`, `renode/peripherals/K210Sysctl.cs`, `K210Sha256.cs`, `renode/scripts/`, `docs/gap-matrix.md`, `docs/sources-pin.md`, and bare-metal suites `run_wp0.sh`, `run_wp1.sh`, `run_sha256.sh`, `run_all.sh`).
-- `src/shrincs_core/` - native C primitives `primitives.c` and `primitives.h` (tested both on host via `ctypes` and compiled to RV64 in `emulator/tests/sha256/`).
+- `emulator/` - Renode K210 full-system emulator (`README.md`, `renode/platforms/k210_soc.repl`, `k210_amigo.repl`, 15 C# peripherals under `renode/peripherals/`, `.resc` scripts, `benchmarks/` WP5/WP6 workloads, schemas & calibration tool, `docs/gap-matrix.md`, `docs/sources-pin.md`, and suites `run_wp0.sh` through `run_wp5.sh`, `run_sha256.sh`, `run_all.sh`).
+- `src/shrincs_core/` - native C primitives `primitives.c` and `primitives.h` (tested both on host via `ctypes` and compiled to RV64 in `emulator/tests/sha256/` and `emulator/benchmarks/workloads/`).
 - `src/shrincs_poc/` - Python UI and simulator package.
+- `tests/` - Krux-style `pytest` unit test suite (109 tests covering native C core, UI pages/hardware/QR, simulator flows, verifier CLI, emulator guardrails, Kboot flash builder, and WP6 calibration).
 - `docs/k210-emulator-plan.md` - the Portuguese emulator plan (WP0 to WP6).
 - `docs/shrincs-source-audit.md` - the SHRINCS source audit.
 - `docs/implementation-plan.md` - the POC plan, source pins and test coverage.
 - `docs/gemini-audit.md` - K210 emulator and documentation audit report.
+- `docs/gitcommits.md` - suggested rebase commit messages and descriptions for commit history cleanup.
 
 ## Review gates
 

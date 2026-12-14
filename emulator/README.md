@@ -1,37 +1,47 @@
 # K210 Full-System Emulator (Renode 1.17.1)
 
-This directory contains the Kendryte K210 full-system emulation layer built on pinned Renode 1.17.1 and xPack RV64 GCC 15.2.0-1. It is separate from `simulator/` (the host CPython + pygame + `kruxsim` UI mock layer): this layer executes real compiled RV64 instructions, traps, dual-hart interrupts, memory aliases, and MMIO peripherals.
+This directory contains the Kendryte K210 full-system emulation layer built on pinned Renode 1.17.1 and xPack RV64 GCC 15.2.0-1. It is separate from `simulator/` (the host CPython + pygame + `kruxsim` UI mock layer): this layer executes real compiled RV64 instructions, traps, dual-hart interrupts, memory aliases, MMIO peripherals, SPI flash boot, and pure-C# hardware crypto models.
 
 See `docs/k210-emulator-plan.md` for the full roadmap (WP0 to WP6) and `emulator/docs/sources-pin.md` / `emulator/docs/gap-matrix.md` for pinned revisions and peripheral coverage.
 
-## What is implemented now
+## What is implemented now (WP0 through WP6 tooling)
 
-- **Custom K210 SoC platform** (`emulator/renode/platforms/k210_soc.repl`):
-  - 6 MiB general SRAM at `0x80000000` aliased uncached at `0x40000000` (`0x0` intentionally unmapped so NULL dereferences trap).
-  - 2 MiB AI SRAM at `0x80600000` aliased uncached at `0x40600000`.
-  - 128 KiB Boot ROM at `0x88000000`.
-  - Two canonical RV64IMAFDC harts (`cpu1` hart 0, `cpu2` hart 1), `CLINT` at `0x02000000` (8 MHz = 400 MHz / `CLINT_CLOCK_DIV(50)`), `PLIC` at `0x0C000000` (65 sources, 4 contexts), `UARTHS` at `0x38000000` -> `plic@33`.
-- **Custom C# peripheral models** (register maps verified against `kendryte-standalone-sdk` commit `02576ba67e8797444f3ee3f34c625b5ed048e707`):
-  - `emulator/renode/peripherals/K210Sysctl.cs` (`0x50440000`): PLL0/1/2 lock status, clock selectors/enables (`clk_en_cent`, `clk_en_peri`), clock thresholds (`clk_th0..6`), `soft_reset`, and `peri_reset` with peripheral reset notification hooks.
-  - `emulator/renode/peripherals/K210Sha256.cs` (`0x502C0000`): genuine FIPS 180-4 512-bit block compression over `sha_data_in1` (`0x20`) with no host crypto library bypass, exact `sha_endian == 1` byte ordering, reverse `sha_result[7 - i]` output mapping, `sha256_quick_init` and `sha256_update_length` support (matching Krux MaixPy `moduhashlib_maixpy.c`), `SYSCTL` bit 26 clock/reset integration, and MMIO telemetry (`GetStats`).
-- **Automated headless test suites**:
-  - WP0 (`emulator/tests/run_wp0.sh`): deterministic virtual-time UART output, `mtvec` illegal-instruction trap test, byte-identical instruction traces, mid-operation snapshot save/restore verified twice with identical UART suffixes and post-restore trace SHA-256, and JSON manifest (`emulator/tests/out/wp0_manifest.json`).
-  - WP1 (`emulator/tests/run_wp1.sh`): runs on `k210_soc.repl` with strict `sysbus UnhandledAccessBehaviour ThrowException` and `SetSerialExecution True`, verifying NULL (`0x0`) load fault (`mcause == 5`, `mtval == 0`), general/AI SRAM alias coherence, dual-hart CLINT IPI (`msip[1]`), CLINT machine timer IRQ (`mtimecmp[0]`), and `K210Sysctl` PLL lock / clock enable / reset pulse.
-  - SHA-256 + RV64 SHRINCS (`emulator/tests/run_sha256.sh`): FIPS 180-4 KATs (empty, `"abc"`, 55/56/64/128-byte boundaries), consecutive `sha256_quick_init` + dynamic length streaming, mid-hash `SYSCTL` reset isolation, and real RV64-compiled `src/shrincs_core/primitives.c` `shrincs_f()` (102-byte input + 16-step chain) cross-checked against independent pure-C software SHA-256 with `minstret` and MMIO counter manifest (`emulator/tests/out/sha256_manifest.json`).
+- **Custom K210 SoC and board platforms:**
+  - `emulator/renode/platforms/k210_soc.repl`: 6 MiB general SRAM (`0x80000000` / uncached `0x40000000`), 2 MiB AI SRAM (`0x80600000` / uncached `0x40600000`), 128 KiB Boot ROM (`0x88000000`), `0x0` intentionally unmapped, two canonical RV64IMAFDC harts, 8 MHz `CLINT` (`CLINT_CLOCK_DIV=50`), 65-source `PLIC`, `UARTHS`, plus all SoC peripherals below.
+  - `emulator/renode/platforms/k210_amigo.repl`: Sipeed Maix Amigo board layer attaching `K210W25qxxFlash` (SPI3 CS0), `K210SdCard` (SPI1 CS0), and `K210Lcd` (SPI0 CS0, 320x480 RGB565 with GPIOHS pin 2 DCX).
+- **15 custom C# peripheral models** (derived from `kendryte-standalone-sdk` commit `02576ba67e8797444f3ee3f34c625b5ed048e707` and Krux MaixPy/Kboot sources):
+  - Core & clocks: `K210Sysctl.cs` (`0x50440000`)
+  - Pure C# crypto (no host crypto library bypass): `K210Sha256.cs` (`0x502C0000`, FIPS 180-4 + `sha256_quick_init` + `sha256_update_length`), `K210Aes.cs` (`0x50450000`, FIPS 197 AES-128/192/256 ECB/CBC + SP 800-38D GCM/GHASH + Krux 4-byte KEF tag in `gcm_out_tag[3]`)
+  - Boot & I/O peripherals: `K210Fpioa.cs` (`0x502B0000`), `K210Gpiohs.cs` (`0x38001000`), `K210Gpio.cs` (`0x50200000`), `K210Rtc.cs` (`0x50460000`), `K210Wdt.cs` (`0x50400000`/`0x50410000`), `K210Timer.cs` (`0x502D0000..0x502F0000`), `K210Uart.cs` (`0x50210000..0x50230000`), `K210Dmac.cs` (`0x50000000`), `K210Spi.cs` (`0x52000000`/`0x53000000`/`0x54000000`)
+  - Board devices: `K210W25qxxFlash.cs` (16 MiB W25Q128 SPI NOR flash), `K210SdCard.cs` (SPI-mode SDHC block device), `K210Lcd.cs` (320x480 RGB565 framebuffer with FNV-1a checksum and PPM dump)
+- **7 automated headless test suites** (all strict `SetSerialExecution True`, zero `time.sleep`, strict `sysbus UnhandledAccessBehaviour ThrowException` on WP1-WP5):
+  - **WP0** (`emulator/tests/run_wp0.sh`): baseline UART, `mtvec` illegal-instruction trap, byte-identical instruction traces, mid-op snapshot save/restore verified twice with post-restore trace SHA-256 diff, `wp0_manifest.json`.
+  - **WP1** (`emulator/tests/run_wp1.sh`): `k210_soc.repl`, NULL `0x0` load fault, general/AI SRAM alias coherence, dual-hart CLINT IPI, CLINT machine timer IRQ, `K210Sysctl` PLL/clock/reset.
+  - **SHA-256 + RV64 SHRINCS** (`emulator/tests/run_sha256.sh`): FIPS 180-4 KATs, `sha256_quick_init`, dynamic length streaming, SYSCTL reset isolation, and RV64-compiled `src/shrincs_core/primitives.c` `shrincs_f()`.
+  - **WP2** (`emulator/tests/run_wp2.sh`): `FPIOA`, `GPIOHS`, `GPIO`, `RTC`, `WDT0`, `TIMER0`, `UART1`, `DMAC`, `SPI3` + `W25Q128` flash ID/erase/NOR-AND program/readback.
+  - **WP3** (`emulator/tests/run_wp3.sh`): `K210Aes` NIST KATs (AES-128 ECB, AES-256 CBC, AES-128 GCM + 4-byte KEF tag + tamper rejection), `K210SdCard` CMD0/8/55+ACMD41/58/17/24 sector write/readback, `K210Lcd` 320x480 framebuffer fill + deterministic checksum.
+  - **WP4** (`emulator/tests/run_wp4.sh`): Kboot-format stage1 loader at `BOOTHI_SRAM_ADDR = 0x805E0000` booting dual-slot flash images (`0x4000`/`0x5000` config sectors, `MAGIC_ID 0x5AA5D0CD`, Slot A `0x00080000`, Slot B `0x00390000`, `K210Sha256` verification) across 3 scenarios: healthy Slot A boot, 1-byte Slot A corruption fallback to Slot B, and dual-slot corruption backup scan + safe halt.
+  - **WP5 / WP6** (`emulator/tests/run_wp5.sh` + `emulator/benchmarks/calibrate.py` + `emulator/benchmarks/workloads/hw_probe.c`): deterministic RV64 SHRINCS benchmark suite (`F_102B`, `H_118B`, `T32_598B`, `T35_646B` across `hw_init`, `hw_quick`, `sw_sha256`) run twice for manifest parity, plus WP6 hardware correlation/calibration CLI and physical K210 `mcycle` probe.
 
 ## Running the suites
 
+Run all 7 Renode suites via Poe (without syncing/installing packages):
+
 ```sh
-bash emulator/tests/run_all.sh
+uv run --no-sync poe emulator-all
 ```
 
-Or via Poe (without syncing/installing packages):
+Or individually:
 
 ```sh
 uv run --no-sync poe emulator-wp0
 uv run --no-sync poe emulator-wp1
 uv run --no-sync poe emulator-sha256
-uv run --no-sync poe emulator-all
+uv run --no-sync poe emulator-wp2
+uv run --no-sync poe emulator-wp3
+uv run --no-sync poe emulator-wp4
+uv run --no-sync poe emulator-wp5
+uv run --no-sync poe emulator-calibrate-check
 ```
 
 Environment overrides:
@@ -40,13 +50,6 @@ Environment overrides:
 
 ## Fidelity boundary (read before citing numbers)
 
-- **Exact within the model:** RV64 instruction bytes, architectural state, `minstret` retired instruction counts, MMIO access ordering, SHA-256 digests, and peripheral reset/compression/FIFO counts.
-- **Not real K210 hardware time:** Renode runs on configurable virtual MIPS, not cycle-accurate K210 RTL. Never report Renode virtual seconds or `minstret` as measured K210 wall-clock latency without physical K210 `mcycle` calibration (WP6).
-
-## Upcoming features (WP2 to WP6)
-
-Ordered by actual `maixpy_main()` boot dependencies:
-1. **WP2 (MaixPy boot path):** `FPIOA` (`0x502B0000`), `SPI3` (`0x54000000`) + emulated W25QXX SPI NOR flash, `DMAC` (`0x50000000`), `RTC` (`0x50460000`), `WDT0/1` (`0x50400000`/`0x50410000`), `GPIOHS` (`0x38001000`) + `GPIO` (`0x50200000`), `UART1..3`, `TIMER0..2`.
-2. **WP3 (Krux + crypto + first board):** `AES` (`0x50450000`), `SPI0/1`, SD card block device, LCD/framebuffer + button/touch input for the first board (Amigo or M5StickV).
-3. **WP4 (Unmodified full firmware):** Boot ROM / Kboot stage 0/1 from SPI flash with A/B slot checks.
-4. **WP5-WP6 (SHRINCS research & calibration):** full SHRINCS stateful/stateless RV64 workloads and physical K210 `mcycle` correlation with published error bounds.
+- **Exact within the model:** RV64 instruction bytes, architectural state, `minstret` retired instruction counts, MMIO access ordering, SHA-256 and AES digests/ciphertexts, Kboot slot verification, LCD framebuffer checksums, and peripheral stats.
+- **Not real K210 hardware time:** Renode runs on configurable virtual MIPS, not cycle-accurate K210 RTL. `emulator/benchmarks/calibrate.py` explicitly reports `status="uncalibrated_no_hardware_data"` and `timing_claim_allowed=false` until physical K210 `mcycle` measurements from `hw_probe.c` are supplied.
+- **Still pending for full unmodified Krux firmware:** RISC-V ACT (formal WP1 ISA suite), `I2C` + touch (`FT6X36`/`GT911`/`CST816`) + `PMU` (`AXP173`/`AXP192`) if required by a Docker-built MaixPy/Krux firmware binary, and physical K210 hardware calibration (WP6).

@@ -1,0 +1,29 @@
+// Sipeed Maix Amigo board on top of the Kendryte K210 SoC.
+// Separates SoC models (k210_soc.repl) from board-level peripherals per plan §5:
+// - SPI3 CS0: W25Q128 16 MiB SPI NOR flash
+// - SPI1 CS0: SPI-mode SDHC card (4 MiB test image)
+// - SPI0 CS0: 320x480 RGB565 LCD framebuffer (DCX on GPIOHS pin 2)
+
+using "./k210_soc.repl"
+
+flash: SPI.K210W25qxxFlash @ none
+    controller: spi3
+    chipSelect: 0
+    preinit:
+        include $ORIGIN/../peripherals/K210W25qxxFlash.cs
+
+sdcard: SPI.K210SdCard @ none
+    controller: spi1
+    chipSelect: 0
+    preinit:
+        include $ORIGIN/../peripherals/K210SdCard.cs
+
+lcd: SPI.K210Lcd @ none
+    controller: spi0
+    gpiohs: gpiohs
+    dcPin: 2
+    chipSelect: 0
+    width: 320
+    height: 480
+    preinit:
+        include $ORIGIN/../peripherals/K210Lcd.cs

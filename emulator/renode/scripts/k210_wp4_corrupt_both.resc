@@ -1,0 +1,14 @@
+using sysbus
+
+mach create
+machine LoadPlatformDescription @emulator/renode/platforms/k210_amigo.repl
+$ex=`machine SetSerialExecution True`
+sysbus UnhandledAccessBehaviour ThrowException
+spi3 LoadFlashBinary 0 $CWD/emulator/tests/build/k210_wp4_flash.bin 0
+# Corrupt 1 byte in both Slot A and Slot B -> bootloader must reject both and halt safely
+spi3 WriteFlashByte 0 0x00080010 0xFF
+spi3 WriteFlashByte 0 0x00390010 0xFF
+sysbus LoadELF @emulator/tests/build/k210_wp4_stage1.elf
+showAnalyzer uart RawStdoutAnalyzer
+emulation RunFor "0.5s"
+quit

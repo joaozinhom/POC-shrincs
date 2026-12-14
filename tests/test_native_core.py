@@ -190,3 +190,83 @@ def test_address_pack_uses_big_endian_fields_and_rejects_unknown_type(native_cor
     assert result == 0
     assert bytes(address) == expected
     assert pack(address, 7, 0, 7, 0, 0, 0) != 0
+
+
+@pytest.mark.parametrize("address_type", [0, 1, 2, 3, 4, 5, 6, 16, 17, 18, 21, 22])
+def test_address_pack_accepts_all_known_shrincs_types(native_core, address_type):
+    pack = native_core.shrincs_address_pack
+    pack.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    pack.restype = ctypes.c_int
+
+    address = (ctypes.c_uint8 * 22)()
+    assert pack(address, 1, 42, address_type, 1, 2, 3) == 0
+    assert address[9] == address_type
+
+
+@pytest.mark.parametrize("address_type", [7, 15, 19, 20, 23, 255])
+def test_address_pack_rejects_unknown_shrincs_types(native_core, address_type):
+    pack = native_core.shrincs_address_pack
+    pack.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    pack.restype = ctypes.c_int
+
+    address = (ctypes.c_uint8 * 22)()
+    assert pack(address, 0, 0, address_type, 0, 0, 0) == -1
+
+
+def test_address_pack_and_f_reject_null_pointers(native_core):
+    pack = native_core.shrincs_address_pack
+    pack.argtypes = [
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_uint8,
+        ctypes.c_uint64,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    pack.restype = ctypes.c_int
+    assert pack(None, 0, 0, 0, 0, 0, 0) == -1
+
+    callback = sha256_callback()
+    f = shrincs_f(native_core, callback)
+    pk_seed = byte_buffer(bytes(range(16)))
+    address = byte_buffer(bytes(range(9)) + bytes([0]) + bytes(range(10, 22)))
+    message = byte_buffer(bytes(range(16)))
+    output = (ctypes.c_uint8 * 16)()
+
+    assert f(SHA256_CALLBACK(), None, pk_seed, address, message, output) == -1
+    assert f(callback, None, None, address, message, output) == -1
+    assert f(callback, None, pk_seed, None, message, output) == -1
+    assert f(callback, None, pk_seed, address, None, output) == -1
+    assert f(callback, None, pk_seed, address, message, None) == -1
+
+
+@pytest.mark.parametrize("address_type", [1, 2, 4, 5, 6, 17, 18, 21, 22])
+def test_f_rejects_non_f_address_types_without_touching_output(native_core, address_type):
+    callback = sha256_callback()
+    f = shrincs_f(native_core, callback)
+    pk_seed = byte_buffer(bytes(range(16)))
+    address = byte_buffer(bytes(range(9)) + bytes([address_type]) + bytes(range(10, 22)))
+    message = byte_buffer(bytes(range(16)))
+    output = (ctypes.c_uint8 * 16)()
+    output[:] = b"\x55" * 16
+
+    assert f(callback, None, pk_seed, address, message, output) == -1
+    assert bytes(output) == b"\x55" * 16
+

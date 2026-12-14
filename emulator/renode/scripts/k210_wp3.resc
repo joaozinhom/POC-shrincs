@@ -1,0 +1,14 @@
+using sysbus
+
+mach create
+machine LoadPlatformDescription @emulator/renode/platforms/k210_amigo.repl
+$ex=`machine SetSerialExecution True`
+sysbus UnhandledAccessBehaviour ThrowException
+gpiohs SetPin 5 True
+sysbus LoadELF @emulator/tests/build/k210_wp3.elf
+showAnalyzer uart RawStdoutAnalyzer
+emulation RunFor "0.5s"
+aes GetStats
+spi0 GetDeviceStats 0
+spi1 GetDeviceStats 0
+quit

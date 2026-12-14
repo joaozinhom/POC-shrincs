@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "K210 Emulator WP5 SHRINCS Benchmark Manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "work_package",
+    "platform",
+    "renode_version",
+    "gcc_version",
+    "elf_sha256",
+    "timing_classification",
+    "exact_within_model",
+    "hardware_measured"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "work_package": { "type": "string" },
+    "platform": { "type": "string" },
+    "renode_version": { "type": "string" },
+    "gcc_version": { "type": "string" },
+    "elf_sha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+    "timing_classification": {
+      "type": "object",
+      "required": ["exact_within_model", "model_dependent", "hardware_only"],
+      "properties": {
+        "exact_within_model": { "type": "array", "items": { "type": "string" } },
+        "model_dependent": { "type": "array", "items": { "type": "string" } },
+        "hardware_only": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "exact_within_model": {
+      "type": "object",
+      "required": ["workloads", "k210_sha256_stats"],
+      "properties": {
+        "k210_sha256_stats": { "type": "string" },
+        "workloads": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["input_bytes", "iterations", "digest_hex", "hw_init_minstret", "hw_quick_minstret", "sw_sha256_minstret"],
+            "properties": {
+              "input_bytes": { "type": "integer", "minimum": 1 },
+              "iterations": { "type": "integer", "minimum": 1 },
+              "digest_hex": { "type": "string", "minLength": 32, "maxLength": 64 },
+              "hw_init_minstret": { "type": "integer", "minimum": 1 },
+              "hw_quick_minstret": { "type": "integer", "minimum": 1 },
+              "sw_sha256_minstret": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "hardware_measured": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["not_measured", "measured"] }
+      }
+    }
+  }
+}

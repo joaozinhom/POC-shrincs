@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "K210 Emulator WP6 Hardware Correlation and Timing Calibration Report",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "status",
+    "emulator_elf_sha256",
+    "timing_claim_allowed"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["uncalibrated_no_hardware_data", "calibrated", "rejected_mismatch"]
+    },
+    "emulator_elf_sha256": { "type": "string" },
+    "hardware_device": { "type": ["string", "null"] },
+    "timing_claim_allowed": { "type": "boolean" },
+    "error_bounds": {
+      "type": ["object", "null"],
+      "properties": {
+        "max_relative_error_pct": { "type": "number" },
+        "rmse_relative_error_pct": { "type": "number" }
+      }
+    }
+  }
+}

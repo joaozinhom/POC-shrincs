@@ -1,15 +1,7 @@
-// Kendryte K210 SoC platform description (WP1+ foundation).
+// Kendryte K210 SoC platform description (WP1 + WP2 + early WP3 crypto).
 // Memory map and peripheral bases verified against kendryte-standalone-sdk
 // commit 02576ba67e8797444f3ee3f34c625b5ed048e707 (lib/bsp/include/platform.h,
-// lib/drivers/include/clint.h, lib/drivers/include/plic.h).
-//
-// Differences vs stock Renode kendryte_k210.repl:
-// - 6 MiB general SRAM at 0x80000000 aliased uncached at 0x40000000 (0x0 unmapped)
-// - 2 MiB AI SRAM at 0x80600000 aliased uncached at 0x40600000
-// - 128 KiB Boot ROM at 0x88000000
-// - Canonical RV64IMAFDC ISA strings on both harts
-// - CLINT frequency set to 8 MHz (400 MHz CPU / CLINT_CLOCK_DIV=50)
-// - Real K210Sysctl peripheral model at 0x50440000
+// lib/drivers/include/clint.h, lib/drivers/include/plic.h, and per-driver headers).
 
 sram: Memory.MappedMemory @ {
         sysbus 0x80000000;
@@ -41,6 +33,18 @@ cpu2: CPU.RiscV64 @ sysbus
 uart: UART.SiFive_UART @ sysbus 0x38000000
     -> plic@33
 
+gpiohs: GPIOPort.K210Gpiohs @ sysbus 0x38001000
+    preinit:
+        include $ORIGIN/../peripherals/K210Gpiohs.cs
+    0 -> plic@34
+    1 -> plic@35
+    2 -> plic@36
+    3 -> plic@37
+    4 -> plic@38
+    5 -> plic@39
+    6 -> plic@40
+    7 -> plic@41
+
 clint: IRQControllers.CoreLevelInterruptor @ sysbus 0x02000000
     [0,1] -> cpu1@[3,7]
     [2,3] -> cpu2@[3,7]
@@ -53,6 +57,36 @@ plic: IRQControllers.PlatformLevelInterruptController @ sysbus 0x0C000000
     numberOfSources: 65
     numberOfContexts: 4
 
+dmac: DMA.K210Dmac @ sysbus 0x50000000
+    preinit:
+        include $ORIGIN/../peripherals/K210Dmac.cs
+    0 -> plic@27
+    1 -> plic@28
+    2 -> plic@29
+    3 -> plic@30
+    4 -> plic@31
+    5 -> plic@32
+
+gpio: GPIOPort.K210Gpio @ sysbus 0x50200000
+    preinit:
+        include $ORIGIN/../peripherals/K210Gpio.cs
+    IRQ -> plic@23
+
+uart1: UART.K210Uart @ sysbus 0x50210000
+    preinit:
+        include $ORIGIN/../peripherals/K210Uart.cs
+    IRQ -> plic@11
+
+uart2: UART.K210Uart @ sysbus 0x50220000
+    IRQ -> plic@12
+
+uart3: UART.K210Uart @ sysbus 0x50230000
+    IRQ -> plic@13
+
+fpioa: Miscellaneous.K210Fpioa @ sysbus 0x502B0000
+    preinit:
+        include $ORIGIN/../peripherals/K210Fpioa.cs
+
 sysctl: Miscellaneous.K210Sysctl @ sysbus 0x50440000
     preinit:
         include $ORIGIN/../peripherals/K210Sysctl.cs
@@ -61,3 +95,48 @@ sha256: Miscellaneous.K210Sha256 @ sysbus 0x502C0000
     sysctl: sysctl
     preinit:
         include $ORIGIN/../peripherals/K210Sha256.cs
+
+aes: Miscellaneous.K210Aes @ sysbus 0x50450000
+    preinit:
+        include $ORIGIN/../peripherals/K210Aes.cs
+
+timer0: Timers.K210Timer @ sysbus 0x502D0000
+    preinit:
+        include $ORIGIN/../peripherals/K210Timer.cs
+    IrqA -> plic@14
+    IrqB -> plic@15
+
+timer1: Timers.K210Timer @ sysbus 0x502E0000
+    IrqA -> plic@16
+    IrqB -> plic@17
+
+timer2: Timers.K210Timer @ sysbus 0x502F0000
+    IrqA -> plic@18
+    IrqB -> plic@19
+
+wdt0: Timers.K210Wdt @ sysbus 0x50400000
+    preinit:
+        include $ORIGIN/../peripherals/K210Wdt.cs
+    IRQ -> plic@21
+
+wdt1: Timers.K210Wdt @ sysbus 0x50410000
+    IRQ -> plic@22
+
+rtc: Timers.K210Rtc @ sysbus 0x50460000
+    preinit:
+        include $ORIGIN/../peripherals/K210Rtc.cs
+    IRQ -> plic@20
+
+spi0: SPI.K210Spi @ sysbus 0x52000000
+    isSpi3: false
+    preinit:
+        include $ORIGIN/../peripherals/K210Spi.cs
+    IRQ -> plic@1
+
+spi1: SPI.K210Spi @ sysbus 0x53000000
+    isSpi3: false
+    IRQ -> plic@2
+
+spi3: SPI.K210Spi @ sysbus 0x54000000
+    isSpi3: true
+    IRQ -> plic@4
