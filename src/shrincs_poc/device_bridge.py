@@ -12,6 +12,7 @@ Two backends expose the exact same API and compile the exact same C sources
 from dataclasses import dataclass
 import ctypes
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,95 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+from typing import Callable
+
+
+BACKEND_LOGGER = logging.getLogger("shrincs_poc.backend")
+ProgressCallback = Callable[[int, str, str], None]
+
+PROG_LINE_RE = re.compile(r"KRUX_PROG\s+stage=([A-Z0-9_]+)\s+done=(\d+)\s+total=(\d+)")
+
+OP_NAMES = {
+    1: "OP_KEYGEN",
+    2: "OP_SIGN_SHRINCS",
+    3: "OP_SIGN_HYBRID_P521",
+    4: "OP_VERIFY_SHRINCS",
+    5: "OP_VERIFY_HYBRID",
+    6: "OP_KEF_ENCRYPT",
+    7: "OP_KEF_DECRYPT",
+    8: "OP_DERIVE_SEED_HKDF",
+}
+
+
+def configure_backend_logging(level_name: str = "INFO") -> None:
+    """Configure structured terminal logging for K210 emulator/C backend operations."""
+    level = getattr(logging, str(level_name).upper(), logging.INFO)
+    root = logging.getLogger("shrincs_poc")
+    root.setLevel(level)
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(
+            logging.Formatter("[%(asctime)s] [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S")
+        )
+        root.addHandler(handler)
+    else:
+        for handler in root.handlers:
+            handler.setLevel(level)
+
+
+def parse_k210_progress_line(line: str) -> tuple[str, int, int] | None:
+    """Extract (stage, done, total) from a K210 UART KRUX_PROG line."""
+    m = PROG_LINE_RE.search(line)
+    if not m:
+        return None
+    return m.group(1), int(m.group(2)), int(m.group(3))
+
+
+def compute_stage_percent(op: int, stage: str, done: int, total: int) -> int:
+    """Map real K210 execution stage + sub-counter to overall 0..100% progress."""
+    frac = min(1.0, max(0.0, (done / total) if total > 0 else 1.0))
+    ranges: dict[int, dict[str, tuple[int, int]]] = {
+        OP_KEYGEN: {
+            "SL_XMSS": (5, 62),
+            "SF_BXMSS8": (62, 92),
+            "P521_KEYGEN": (92, 98),
+            "FLASH_INIT": (98, 100),
+        },
+        OP_SIGN_SHRINCS: {
+            "FLASH_COMMIT": (5, 15),
+            "WOTS_C": (15, 75),
+            "FORS": (5, 20),
+            "HYPERTREE": (20, 95),
+            "SELF_VERIFY": (95, 100),
+        },
+        OP_SIGN_HYBRID_P521: {
+            "FLASH_COMMIT": (5, 15),
+            "WOTS_C": (15, 55),
+            "FORS": (5, 20),
+            "HYPERTREE": (20, 82),
+            "SELF_VERIFY": (82, 88),
+            "P521_SIGN": (88, 100),
+        },
+        OP_VERIFY_SHRINCS: {
+            "VERIFY_SHRINCS": (10, 98),
+        },
+        OP_VERIFY_HYBRID: {
+            "VERIFY_SHRINCS": (10, 35),
+            "VERIFY_P521": (35, 98),
+        },
+        OP_KEF_ENCRYPT: {
+            "KEF_PBKDF2_AES": (10, 98),
+        },
+        OP_KEF_DECRYPT: {
+            "KEF_PBKDF2_AES": (10, 98),
+        },
+        OP_DERIVE_SEED_HKDF: {
+            "HKDF": (10, 98),
+        },
+    }
+    lo, hi = ranges.get(op, {}).get(stage, (10, 95))
+    return int(round(lo + (hi - lo) * frac))
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -151,10 +241,21 @@ class K210EmulatorBridge:
         resp_dump_bytes: int = 12288,
         virtual_run: str = "00:00:08",
         persist_flash: bool = False,
+        progress_cb: ProgressCallback | None = None,
     ) -> tuple[int, int, tuple[int, int, int, int], bytes, str, str]:
         self.ensure_firmware()
         if not self.renode_bin.is_file():
             raise DeviceBridgeError(f"Renode binary not found at {self.renode_bin}")
+
+        op_name = OP_NAMES.get(op, f"OP_{op}")
+        t_start = time.monotonic()
+        BACKEND_LOGGER.info(
+            "Starting %s on K210 RV64 (Renode k210_amigo.repl, K210Sha256/K210Aes HW, vtime=%s)",
+            op_name,
+            virtual_run,
+        )
+        if progress_cb is not None:
+            progress_cb(2, "BOOT_K210", f"Starting {op_name} on K210 RV64...")
 
         req_blob = struct.pack("<IIII", RPC_REQ_MAGIC, op, flags, len(payload)) + payload
 
@@ -181,7 +282,7 @@ class K210EmulatorBridge:
             env["K210_RESP_PATH"] = str(resp_path)
             env["K210_RESP_LEN"] = str(resp_dump_bytes)
 
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [
                     str(self.renode_bin),
                     "--console",
@@ -192,12 +293,38 @@ class K210EmulatorBridge:
                 cwd=str(ROOT),
                 env=env,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
-                check=False,
+                bufsize=1,
             )
 
-            output = proc.stdout + "\n" + proc.stderr
+            lines: list[str] = []
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                lines.append(raw_line)
+                stripped = raw_line.rstrip()
+                if stripped:
+                    BACKEND_LOGGER.debug("renode: %s", stripped)
+                prog = parse_k210_progress_line(stripped)
+                if prog is not None:
+                    stage, done, total = prog
+                    pct = compute_stage_percent(op, stage, done, total)
+                    elapsed = time.monotonic() - t_start
+                    BACKEND_LOGGER.info(
+                        "%s progress: %3d%% stage=%s (%d/%d) elapsed=%.1fs",
+                        op_name,
+                        pct,
+                        stage,
+                        done,
+                        total,
+                        elapsed,
+                    )
+                    if progress_cb is not None:
+                        progress_cb(pct, stage, f"{done}/{total} ({elapsed:.1f}s)")
+
+            proc.wait()
+            output = "".join(lines)
             if proc.returncode != 0 or not resp_path.is_file():
                 raise DeviceBridgeError(
                     f"Renode RPC failed (rc={proc.returncode}): {output[-600:]}"
@@ -220,16 +347,37 @@ class K210EmulatorBridge:
             aes_m = re.search(r"ops=\d+ blocks=\d+", output)
             sha_stats = sha_m.group(0) if sha_m else ""
             aes_stats = aes_m.group(0) if aes_m else ""
+            elapsed = time.monotonic() - t_start
+
+            BACKEND_LOGGER.info(
+                "Finished %s: status=%d minstret=%d elapsed=%.2fs sha256=[%s] aes=[%s]",
+                op_name,
+                status,
+                minstret,
+                elapsed,
+                sha_stats,
+                aes_stats,
+            )
+            if progress_cb is not None:
+                progress_cb(100, "DONE", f"{minstret} inst ({elapsed:.1f}s)")
 
             return status, minstret, (aux0, aux1, aux2, aux3), raw_resp[36 : 36 + out_len], sha_stats, aes_stats
 
     def derive_seed_hkdf(
-        self, frame_digests: list[bytes], info: bytes = b"krux-shrincs-camera-seed-v1", salt: bytes = b""
+        self,
+        frame_digests: list[bytes],
+        info: bytes = b"krux-shrincs-camera-seed-v1",
+        salt: bytes = b"",
+        progress_cb: ProgressCallback | None = None,
     ) -> SeedResult:
         ikm = b"".join(frame_digests)
         payload = struct.pack("<III", len(ikm), len(info), len(salt)) + ikm + info + salt
         status, minstret, _, out, sha_stats, _ = self._call_rpc(
-            OP_DERIVE_SEED_HKDF, payload, resp_dump_bytes=256, virtual_run="00:00:01"
+            OP_DERIVE_SEED_HKDF,
+            payload,
+            resp_dump_bytes=256,
+            virtual_run="00:00:01",
+            progress_cb=progress_cb,
         )
         if status != 0 or len(out) != 80:
             raise DeviceBridgeError(f"K210 HKDF seed derivation failed: status={status}")
@@ -246,6 +394,7 @@ class K210EmulatorBridge:
         seed: bytes,
         tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
         tree_depth: int = POC_FXMSS_DEPTH,
+        progress_cb: ProgressCallback | None = None,
     ) -> KeygenResult:
         if len(seed) != 48:
             raise ValueError("SHRINCS seed must be exactly 48 bytes")
@@ -256,6 +405,7 @@ class K210EmulatorBridge:
             resp_dump_bytes=12288,
             virtual_run="00:00:20",
             persist_flash=True,
+            progress_cb=progress_cb,
         )
         if status != 0:
             raise DeviceBridgeError(f"K210 keygen failed: status={status}")
@@ -285,6 +435,7 @@ class K210EmulatorBridge:
         bxmss8_cache: bytes | None,
         p521_priv: bytes = b"\x00" * 66,
         p521_pub: bytes = b"\x00" * 133,
+        progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         flags = 0
         if use_stateful:
@@ -317,6 +468,7 @@ class K210EmulatorBridge:
             resp_dump_bytes=8192,
             virtual_run=vtime,
             persist_flash=use_flash_store_then_sign,
+            progress_cb=progress_cb,
         )
         if status != 0:
             raise DeviceBridgeError(f"K210 sign failed: status={status}")
@@ -347,6 +499,7 @@ class K210EmulatorBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         return self._sign_common(
             OP_SIGN_SHRINCS,
@@ -358,6 +511,7 @@ class K210EmulatorBridge:
             state_ctr,
             opt_rand,
             bxmss8_cache,
+            progress_cb=progress_cb,
         )
 
     def sign_hybrid_p521(
@@ -372,6 +526,7 @@ class K210EmulatorBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         return self._sign_common(
             OP_SIGN_HYBRID_P521,
@@ -385,10 +540,16 @@ class K210EmulatorBridge:
             bxmss8_cache,
             p521_priv=p521_priv,
             p521_pub=p521_pub,
+            progress_cb=progress_cb,
         )
 
     def verify_shrincs(
-        self, pubkey: bytes, message: bytes, signature: bytes, ctx: bytes = b"krux-shrincs-message-v1"
+        self,
+        pubkey: bytes,
+        message: bytes,
+        signature: bytes,
+        ctx: bytes = b"krux-shrincs-message-v1",
+        progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
         payload = (
             pubkey
@@ -398,7 +559,11 @@ class K210EmulatorBridge:
             + signature
         )
         status, minstret, aux, _, sha_stats, _ = self._call_rpc(
-            OP_VERIFY_SHRINCS, payload, resp_dump_bytes=256, virtual_run="00:00:04"
+            OP_VERIFY_SHRINCS,
+            payload,
+            resp_dump_bytes=256,
+            virtual_run="00:00:04",
+            progress_cb=progress_cb,
         )
         if status != 0:
             raise DeviceBridgeError(f"K210 verify failed: status={status}")
@@ -419,6 +584,7 @@ class K210EmulatorBridge:
         shrincs_sig: bytes,
         p521_sig: bytes,
         ctx: bytes = b"krux-shrincs-p521-psbt-v1",
+        progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
         payload = (
             pubkey
@@ -430,7 +596,11 @@ class K210EmulatorBridge:
             + shrincs_sig
         )
         status, minstret, aux, _, sha_stats, _ = self._call_rpc(
-            OP_VERIFY_HYBRID, payload, resp_dump_bytes=256, virtual_run="00:00:08"
+            OP_VERIFY_HYBRID,
+            payload,
+            resp_dump_bytes=256,
+            virtual_run="00:00:08",
+            progress_cb=progress_cb,
         )
         if status != 0:
             raise DeviceBridgeError(f"K210 hybrid verify failed: status={status}")
@@ -450,6 +620,7 @@ class K210EmulatorBridge:
         salt: bytes,
         iv: bytes,
         iterations: int = 1000,
+        progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
         payload = (
             struct.pack("<IIII", iterations, len(password), len(salt), len(plaintext))
@@ -459,7 +630,11 @@ class K210EmulatorBridge:
             + plaintext
         )
         status, minstret, _, out, sha_stats, aes_stats = self._call_rpc(
-            OP_KEF_ENCRYPT, payload, resp_dump_bytes=4096, virtual_run="00:00:04"
+            OP_KEF_ENCRYPT,
+            payload,
+            resp_dump_bytes=4096,
+            virtual_run="00:00:04",
+            progress_cb=progress_cb,
         )
         if status != 0:
             raise DeviceBridgeError(f"K210 KEF encrypt failed: status={status}")
@@ -478,6 +653,7 @@ class K210EmulatorBridge:
         password: bytes,
         salt: bytes,
         iterations: int = 1000,
+        progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
         payload = (
             struct.pack("<IIII", iterations, len(password), len(salt), len(kef_payload))
@@ -486,7 +662,11 @@ class K210EmulatorBridge:
             + kef_payload
         )
         status, minstret, _, out, sha_stats, aes_stats = self._call_rpc(
-            OP_KEF_DECRYPT, payload, resp_dump_bytes=4096, virtual_run="00:00:04"
+            OP_KEF_DECRYPT,
+            payload,
+            resp_dump_bytes=4096,
+            virtual_run="00:00:04",
+            progress_cb=progress_cb,
         )
         if status == -2:
             raise ValueError("KEF authentication tag mismatch or wrong password")
@@ -593,16 +773,24 @@ class NativeCBridge:
         return lib
 
     def derive_seed_hkdf(
-        self, frame_digests: list[bytes], info: bytes = b"krux-shrincs-camera-seed-v1", salt: bytes = b""
+        self,
+        frame_digests: list[bytes],
+        info: bytes = b"krux-shrincs-camera-seed-v1",
+        salt: bytes = b"",
+        progress_cb: ProgressCallback | None = None,
     ) -> SeedResult:
         import hmac
 
+        if progress_cb is not None:
+            progress_cb(10, "HKDF", "native C")
         ikm = b"".join(frame_digests)
         salt_used = salt if salt else b"\x00" * 32
         prk = hmac.new(salt_used, ikm, hashlib.sha256).digest()
         t1 = hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
         t2 = hmac.new(prk, t1 + info + b"\x02", hashlib.sha256).digest()
         seed = (t1 + t2)[:48]
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return SeedResult(seed=seed, fingerprint=hashlib.sha256(seed).digest(), backend=self.backend_name)
 
     def keygen(
@@ -610,7 +798,10 @@ class NativeCBridge:
         seed: bytes,
         tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
         tree_depth: int = POC_FXMSS_DEPTH,
+        progress_cb: ProgressCallback | None = None,
     ) -> KeygenResult:
+        if progress_cb is not None:
+            progress_cb(10, "SL_XMSS", "native C")
         sk = ctypes.create_string_buffer(82)
         pk = ctypes.create_string_buffer(48)
         p_priv = ctypes.create_string_buffer(66)
@@ -618,10 +809,14 @@ class NativeCBridge:
         rc = self._lib.shrincs_sw_keygen(seed, tree_shape, tree_depth, sk, pk)
         if rc != 0:
             raise DeviceBridgeError(f"native C keygen failed: {rc}")
+        if progress_cb is not None:
+            progress_cb(85, "P521_KEYGEN", "native C")
         rc = self._lib.p521_keygen_from_seed(seed, p_priv, p_pub)
         if rc != 0:
             raise DeviceBridgeError(f"native C P-521 keygen failed: {rc}")
         self._flash_counters[pk.raw] = 0
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return KeygenResult(
             seckey=sk.raw,
             pubkey=pk.raw,
@@ -642,8 +837,11 @@ class NativeCBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         del bxmss8_cache
+        if progress_cb is not None:
+            progress_cb(20, "SIGN", "native C")
         pk = ctypes.create_string_buffer(48)
         self._lib.shrincs_pubkey_from_seckey(seckey, pk)
         eff_use = use_stateful
@@ -670,6 +868,8 @@ class NativeCBridge:
         )
         if sv != 1:
             raise DeviceBridgeError("local self-verify failed")
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return SignResult(
             shrincs_sig=sig_bytes,
             p521_sig=None,
@@ -692,25 +892,39 @@ class NativeCBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         base = self.sign_shrincs(
             seckey, message, ctx, use_stateful, use_flash_store_then_sign,
-            state_ctr, opt_rand, bxmss8_cache,
+            state_ctr, opt_rand, bxmss8_cache, progress_cb=progress_cb,
         )
+        if progress_cb is not None:
+            progress_cb(85, "P521_SIGN", "native C")
         p_sig = ctypes.create_string_buffer(132)
         if self._lib.p521_sign(p521_priv, message, len(message), p_sig) != 0:
             raise DeviceBridgeError("native C P-521 sign failed")
         if self._lib.p521_verify(p521_pub, message, len(message), p_sig.raw) != 1:
             raise DeviceBridgeError("native C P-521 self-verify failed")
         base.p521_sig = p_sig.raw
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return base
 
     def verify_shrincs(
-        self, pubkey: bytes, message: bytes, signature: bytes, ctx: bytes = b"krux-shrincs-message-v1"
+        self,
+        pubkey: bytes,
+        message: bytes,
+        signature: bytes,
+        ctx: bytes = b"krux-shrincs-message-v1",
+        progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
+        if progress_cb is not None:
+            progress_cb(50, "VERIFY_SHRINCS", "native C")
         v = self._lib.shrincs_sw_verify(
             message, len(message), signature, len(signature), ctx, len(ctx), pubkey
         )
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return VerifyResult(valid=(v == 1), shrincs_valid=(v == 1), p521_valid=None, backend=self.backend_name)
 
     def verify_hybrid_p521(
@@ -721,16 +935,31 @@ class NativeCBridge:
         shrincs_sig: bytes,
         p521_sig: bytes,
         ctx: bytes = b"krux-shrincs-p521-psbt-v1",
+        progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
+        if progress_cb is not None:
+            progress_cb(40, "VERIFY_SHRINCS", "native C")
         v1 = self._lib.shrincs_sw_verify(
             message, len(message), shrincs_sig, len(shrincs_sig), ctx, len(ctx), pubkey
         ) == 1
+        if progress_cb is not None:
+            progress_cb(80, "VERIFY_P521", "native C")
         v2 = self._lib.p521_verify(p521_pub, message, len(message), p521_sig) == 1
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return VerifyResult(valid=(v1 and v2), shrincs_valid=v1, p521_valid=v2, backend=self.backend_name)
 
     def kef_encrypt(
-        self, plaintext: bytes, password: bytes, salt: bytes, iv: bytes, iterations: int = 1000
+        self,
+        plaintext: bytes,
+        password: bytes,
+        salt: bytes,
+        iv: bytes,
+        iterations: int = 1000,
+        progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
+        if progress_cb is not None:
+            progress_cb(30, "KEF_PBKDF2_AES", "native C")
         out = ctypes.create_string_buffer(len(plaintext) + 32)
         out_len = ctypes.c_size_t(0)
         rc = self._lib.kef_v20_sw_encrypt(
@@ -739,6 +968,8 @@ class NativeCBridge:
         )
         if rc != 0:
             raise DeviceBridgeError(f"KEF encrypt failed: {rc}")
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return KefResult(
             data=out.raw[: out_len.value],
             fingerprint=hashlib.sha256(plaintext).digest(),
@@ -746,8 +977,15 @@ class NativeCBridge:
         )
 
     def kef_decrypt(
-        self, kef_payload: bytes, password: bytes, salt: bytes, iterations: int = 1000
+        self,
+        kef_payload: bytes,
+        password: bytes,
+        salt: bytes,
+        iterations: int = 1000,
+        progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
+        if progress_cb is not None:
+            progress_cb(30, "KEF_PBKDF2_AES", "native C")
         out = ctypes.create_string_buffer(len(kef_payload))
         out_len = ctypes.c_size_t(0)
         rc = self._lib.kef_v20_sw_decrypt(
@@ -759,4 +997,6 @@ class NativeCBridge:
         if rc != 0:
             raise DeviceBridgeError(f"KEF decrypt failed: {rc}")
         pt = out.raw[: out_len.value]
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
         return KefResult(data=pt, fingerprint=hashlib.sha256(pt).digest(), backend=self.backend_name)

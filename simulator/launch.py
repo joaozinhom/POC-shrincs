@@ -35,7 +35,7 @@ def main(argv=None):
 
     args = build_parser().parse_args(argv)
     device = resolve_device(devices, args.device)
-    run(device, args.sequence, backend=args.backend)
+    run(device, args.sequence, backend=args.backend, log_level=args.log_level)
     return 0
 
 

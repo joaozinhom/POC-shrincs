@@ -153,6 +153,45 @@ class Display:
                 y += font.get_sized_height()
         self._refresh()
 
+    @_surface_locked
+    def draw_progress(self, title, stage, percent, detail=""):
+        import pygame as pg
+        import runtime
+        from kruxsim import devices
+
+        lcd = runtime.LCD
+        board = runtime.BOARD_CONFIG
+        font = devices.load_font(board["type"])[0]
+        pct = max(0, min(100, int(percent)))
+
+        self.surface.fill((0, 0, 0))
+        lh = font.get_sized_height()
+        y = max(12, self.height // 2 - lh * 3)
+
+        title_surf, _ = font.render(str(title), lcd.rgb565torgb888(0xFF07))
+        self.surface.blit(title_surf, (max(4, (self.width - title_surf.get_width()) // 2), y))
+        y += lh + 8
+
+        stage_surf, _ = font.render(f"{stage} ({pct}%)", lcd.rgb565torgb888(0xFFFF))
+        self.surface.blit(stage_surf, (max(4, (self.width - stage_surf.get_width()) // 2), y))
+        y += lh + 10
+
+        bar_margin = max(16, self.width // 10)
+        bar_w = max(40, self.width - 2 * bar_margin)
+        bar_h = max(16, lh)
+        pg.draw.rect(self.surface, (80, 80, 80), (bar_margin, y, bar_w, bar_h), width=2)
+        fill_w = int((bar_w - 4) * pct / 100.0)
+        if fill_w > 0:
+            pg.draw.rect(
+                self.surface, (0, 200, 90), (bar_margin + 2, y + 2, fill_w, bar_h - 4)
+            )
+        y += bar_h + 10
+
+        if detail:
+            det_surf, _ = font.render(str(detail), lcd.rgb565torgb888(0xC618))
+            self.surface.blit(det_surf, (max(4, (self.width - det_surf.get_width()) // 2), y))
+        self._refresh()
+
     @staticmethod
     def _wrap(text, max_chars):
         words = text.split()
