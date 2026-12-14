@@ -1,0 +1,63 @@
+// Kendryte K210 SoC platform description (WP1+ foundation).
+// Memory map and peripheral bases verified against kendryte-standalone-sdk
+// commit 02576ba67e8797444f3ee3f34c625b5ed048e707 (lib/bsp/include/platform.h,
+// lib/drivers/include/clint.h, lib/drivers/include/plic.h).
+//
+// Differences vs stock Renode kendryte_k210.repl:
+// - 6 MiB general SRAM at 0x80000000 aliased uncached at 0x40000000 (0x0 unmapped)
+// - 2 MiB AI SRAM at 0x80600000 aliased uncached at 0x40600000
+// - 128 KiB Boot ROM at 0x88000000
+// - Canonical RV64IMAFDC ISA strings on both harts
+// - CLINT frequency set to 8 MHz (400 MHz CPU / CLINT_CLOCK_DIV=50)
+// - Real K210Sysctl peripheral model at 0x50440000
+
+sram: Memory.MappedMemory @ {
+        sysbus 0x80000000;
+        sysbus 0x40000000
+    }
+    size: 0x600000
+
+aiSram: Memory.MappedMemory @ {
+        sysbus 0x80600000;
+        sysbus 0x40600000
+    }
+    size: 0x200000
+
+bootRom: Memory.MappedMemory @ sysbus 0x88000000
+    size: 0x20000
+
+cpu1: CPU.RiscV64 @ sysbus
+    cpuType: "rv64imafdc_zicsr_zifencei"
+    privilegedArchitecture: PrivilegedArchitecture.Priv1_10
+    timeProvider: clint
+    hartId: 0
+
+cpu2: CPU.RiscV64 @ sysbus
+    cpuType: "rv64imafdc_zicsr_zifencei"
+    privilegedArchitecture: PrivilegedArchitecture.Priv1_10
+    timeProvider: clint
+    hartId: 1
+
+uart: UART.SiFive_UART @ sysbus 0x38000000
+    -> plic@33
+
+clint: IRQControllers.CoreLevelInterruptor @ sysbus 0x02000000
+    [0,1] -> cpu1@[3,7]
+    [2,3] -> cpu2@[3,7]
+    frequency: 8000000
+    numberOfTargets: 2
+
+plic: IRQControllers.PlatformLevelInterruptController @ sysbus 0x0C000000
+    [0,1] -> cpu1@[11,9]
+    [2,3] -> cpu2@[11,9]
+    numberOfSources: 65
+    numberOfContexts: 4
+
+sysctl: Miscellaneous.K210Sysctl @ sysbus 0x50440000
+    preinit:
+        include $ORIGIN/../peripherals/K210Sysctl.cs
+
+sha256: Miscellaneous.K210Sha256 @ sysbus 0x502C0000
+    sysctl: sysctl
+    preinit:
+        include $ORIGIN/../peripherals/K210Sha256.cs

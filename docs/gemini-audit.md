@@ -141,3 +141,15 @@ Verificadas diretamente em `lib/bsp/include/platform.h`, `lib/drivers/include/cl
 ## 6. Revisão do diff não commitado
 
 **Pendente:** nenhum comando `git` foi executado. Assim que `git status` e `git diff` forem fornecidos (ou autorizados), esta seção deve registrar quais arquivos desta auditoria fazem parte do diff pendente e se algum item novo aparece fora da árvore já inspecionada.
+
+---
+
+## 7. Atualização pós-implementação (2026-12-14)
+
+Os itens de WP0, WP1 (fundação de SoC), a fatia inicial de `SHA-256` em hardware e os achados secundários listados nas seções 2 a 5 foram implementados e verificados:
+
+- **WP0 fechado (`emulator/tests/run_wp0.sh`):** remoção de `time.sleep` e do bypass de TX UART no host, `SetSerialExecution True`, build antes do teste de override de `RENODE`, derivação do PC da UART em caixa alta via `objdump`, teste de trap `mtvec`, inicialização de `mstatus.FS`/`mie`/`mip` em `start.S`, snapshot no meio da execução com comparação de SHA-256 dos sufixos de trace pós-restore, manifesto JSON (`wp0_manifest.json`) e endurecimento de `.gitignore` (`emulator/artifacts/`, `*.save`, `*.tr`).
+- **WP1 implementado (`emulator/tests/run_wp1.sh`):** plataforma própria `emulator/renode/platforms/k210_soc.repl` (6 MiB SRAM `0x80000000`/`0x40000000`, 2 MiB AI SRAM `0x80600000`/`0x40600000`, Boot ROM 128 KiB `0x88000000`, `0x0` não mapeado, CLINT 8 MHz), periférico C# `emulator/renode/peripherals/K210Sysctl.cs` (`0x50440000`) e suíte bare-metal estrita (`ThrowException`) validando fault em `0x0`, coerência de aliases, IPI entre dois harts, timer CLINT e sequências PLL/clock/reset do SYSCTL.
+- **Fatia inicial WP3 SHA-256 + SHRINCS RV64 (`emulator/tests/run_sha256.sh`):** periférico C# `emulator/renode/peripherals/K210Sha256.cs` (`0x502C0000`) com compressão FIPS 180-4 pura sobre `sha_data_in1` (sem atalho de biblioteca criptográfica do host), integrado ao reset/clock bit 26 do `K210Sysctl`, validado contra KATs FIPS 180-4, `sha256_quick_init`, `sha256_update_length`, isolamento de reset e `src/shrincs_core/primitives.c` (`shrincs_f`) compilado para RV64. Contagens `minstret` e MMIO ficam registradas separadamente no manifesto `sha256_manifest.json` como métricas do modelo, não tempo real de hardware.
+- **Achados secundários e docs:** conflito OpenCV removido em `pyproject.toml`/`uv.lock`, bug de seleção `--device` corrigido em `simulator/launch.py` e `src/shrincs_poc/simulator.py`, `PSBT` removido de `SIGN_LABELS`, `shrincs_zero()` volátil adicionado em `primitives.c`, `emulator/README.md` criado, `README.md`, `docs/k210-emulator-plan.md`, `emulator/docs/gap-matrix.md` e `emulator/docs/sources-pin.md` sincronizados, e guardrails de emulador adicionados em `tests/test_emulator_assets.py`.
+- **Próximos passos abertos (WP2 a WP6):** RISC-V ACT (fechamento formal de WP1), periféricos de boot do `maixpy_main()` (`FPIOA`, `SPI3` + flash W25QXX, `DMAC`, `RTC`, `WDT0/1`, `GPIOHS`/`GPIO`, `UART1..3`, `TIMER0..2`), `AES` + SD + LCD/entrada (WP3), Kboot A/B (WP4) e calibração em K210 físico com `mcycle` (WP6).

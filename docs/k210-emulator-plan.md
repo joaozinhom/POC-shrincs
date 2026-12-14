@@ -1,6 +1,6 @@
 # Plano separado: emulador K210 para Krux e SHRINCS
 
-Status: proposta para discussão. O Renode 1.17.1, a toolchain xPack GCC 15.2.0-1 e o SDK Kendryte standalone revisão 02576ba estão instalados. O WP0 de bare-metal (UART, trace e snapshot) foi executado. Nenhum build de firmware, boot, flash ou execução em hardware aconteceu.
+Status: em implementação incremental. Renode 1.17.1, toolchain xPack GCC 15.2.0-1 e SDK Kendryte standalone revisão `02576ba` estão instalados e fixados. Concluídos até agora: WP0 completo (bare-metal UART, trap `mtvec`, trace determinístico, snapshot no meio da execução com comparação de sufixo de trace e manifesto JSON), fundação WP1 (`emulator/renode/platforms/k210_soc.repl`, `K210Sysctl.cs`, testes bare-metal de fault em `0x0`, aliases de SRAM, IPI entre dois harts, timer CLINT e SYSCTL) e fatia inicial de criptografia (`K210Sha256.cs` com KATs FIPS 180-4 e `shrincs_f` compilado para RV64). Ainda pendentes: RISC-V ACT (fechamento de WP1), periféricos de boot do MaixPy/Krux (WP2 a WP4) e correlação/calibração em hardware físico K210 (WP6). Nenhum build de firmware completo, flash ou execução em hardware aconteceu.
 
 ## 1. Objetivo
 
@@ -142,20 +142,21 @@ Regras de arquitetura:
 
 P0, necessário para testes bare-metal:
 
-- mapa de memória e aliases;
-- UART;
-- CLINT, timers e IPI;
-- PLIC;
+- mapa de memória e aliases (6 MiB SRAM `0x80000000`/`0x40000000`, 2 MiB AI SRAM `0x80600000`/`0x40600000`, Boot ROM `0x88000000`, `0x0` não mapeado);
+- UART (`UARTHS` em `0x38000000`, além de `UART1/2/3` em `0x50210000..0x50230000`);
+- CLINT (divisor 50 / 8 MHz a 400 MHz), timers (`TIMER0/1/2` em `0x502D0000..0x502F0000`) e IPI;
+- PLIC (`0x0C000000`, 65 fontes);
 - CSRs e reset dos dois harts;
-- SYSCTL, clocks e resets necessários ao SDK.
+- SYSCTL (`0x50440000`), clocks e resets necessários ao SDK;
+- WDT0/WDT1 (`0x50400000`/`0x50410000`) e RTC (`0x50460000`), inicializados no caminho de boot do MaixPy/Krux.
 
 P1, necessário para MaixPy e Krux:
 
-- GPIO e FPIOA;
-- SPI e flash;
-- SHA-256;
-- AES, quando exigido pelo boot ou pelos testes de KEF;
-- DMA, somente se o caminho exercitado realmente o utilizar;
+- `GPIOHS` (`0x38001000`), `GPIO` (`0x50200000`) e `FPIOA` (`0x502B0000`);
+- `SPI0` (`0x52000000`), `SPI1` (`0x53000000`), `SPI3` (`0x54000000`) e flash SPI W25QXX;
+- `SHA-256` (`0x502C0000`);
+- `AES` (`0x50450000`) e `OTP` (`0x50420000`), quando exigidos pelo boot ou pelos testes de KEF;
+- `DMAC` (`0x50000000`), inicializado no `maixpy_main`;
 - armazenamento SD;
 - framebuffer/LCD e entrada da placa escolhida.
 

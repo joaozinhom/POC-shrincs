@@ -9,6 +9,12 @@
     .type _start, @function
 
 _start:
+    # Disable interrupts and enable FPU state (mstatus.FS = Dirty/Initial) to match lp64d ABI
+    csrw mie, zero
+    csrw mip, zero
+    li t0, 0x6000
+    csrw mstatus, t0
+
     la t0, trap_handler
     csrw mtvec, t0
 

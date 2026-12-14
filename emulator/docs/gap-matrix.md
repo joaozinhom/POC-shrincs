@@ -77,13 +77,13 @@ was found. Status: `covered` = block present with a named model and visible wiri
 
 | Block | Plan priority (§6) | Present in Renode 1.17.1 platform file | Other Renode model found | Status | Note |
 |---|---|---|---|---|---|
-| SYSCTL (clocks, resets, peripherals) | P0 | No. No SysController/FPIOA/sysctl instantiation; the only SYSCTL artefacts are `sysbus Tag` entries at `0x50440000` size `0x10000` in `kendryte_k210.resc` lines 11–17 | No. No SysController model file; tags are annotations, not a model | partial | Address window is named (SYSCTL, pll0/pll1/pll_lock, clk_sel0, clk_en_cent, clk_en_peri) but no register semantics. SDK clock/reset behaviour is unmodelled until the SDK revision is read (`sources-pin.md` §5). WP1 "corrigir memória, aliases, reset e CSRs" depends on this (plan §10). |
-| UART (console) | P0 | Yes — `uart: UART.SiFive_UART @ sysbus 0x38000000`, `-> plic@33` (lines 19–20) | Yes — same type instantiated by this platform file; no separate model file in the install | covered | Only the TX path is exercised by the demo (line 20 writes offset `0x8` = 1). Receiver/loopback, baud/queue behaviour and interrupt routing beyond `plic@33` were not verified. Whether `0x38000000` is the K210 UART base was not checked against the SDK/datasheet. |
-| CLINT (timers, IPIs) | P0 | Yes — `IRQControllers.CoreLevelInterruptor @ 0x02000000`, 62 MHz, 2 targets, `[0,1] -> cpu1@[3,7]`, `[2,3] -> cpu2@[3,7]` (lines 22–26) | Yes — same type instantiated by this platform file | covered | Wiring and frequency are visible in the file. CLINT internal register map, machine-timer/mtimecmp semantics and IPI delivery were not read in a K210 source, so no cycle or deadline claims are made. |
-| PLIC (interrupt controller) | P0 | Yes — `IRQControllers.PlatformLevelInterruptController @ 0x0C000000`, `numberOfSources: 65`, `numberOfContexts: 4`, both harts at `[11,9]` (lines 28–32) | Yes — same type instantiated by this platform file | covered | Renode declares 65 sources / 4 contexts; whether that matches the K210 PLIC was not verified against the datasheet. Priority/claim/complete register behaviour unverified. |
+| SYSCTL (clocks, resets, peripherals) | P0 | Stock `.repl`: No (only `sysbus Tag` entries in `kendryte_k210.resc`). Project `k210_soc.repl`: **Yes** (`Miscellaneous.K210Sysctl @ 0x50440000`) | Project C# model `emulator/renode/peripherals/K210Sysctl.cs` | covered (project) | Derived from SDK `sysctl.h`/`sysctl.c` (`02576ba6...`). Models PLL0/1/2 lock, `clk_sel0/1`, `clk_en_cent`, `clk_en_peri`, `soft_reset`, `peri_reset` callbacks, `clk_th0..6`, `reset_status`, and `power_sel`. Exercised by `emulator/tests/run_wp1.sh` and `run_sha256.sh`. |
+| UART (console) | P0 | Yes: `uart: UART.SiFive_UART @ sysbus 0x38000000`, `-> plic@33` (both stock and `k210_soc.repl`) | Same built-in type | covered | Base `0x38000000` and PLIC IRQ 33 match SDK `platform.h:31` and `plic.h:189`. Guest-side TX enable and `UART_TX_FULL` polling verified by WP0/WP1/SHA-256 runs. RX/loopback and UART interrupts remain to be tested. |
+| CLINT (timers, IPIs) | P0 | Yes: `IRQControllers.CoreLevelInterruptor @ 0x02000000` (stock: 62 MHz; project `k210_soc.repl`: 8 MHz = 400 MHz / `CLINT_CLOCK_DIV=50`) | Same built-in type | covered | Base `0x02000000` and `CLINT_CLOCK_DIV = 50` match SDK `platform.h:27` and `clint.h:64`. Dual-hart `msip[1]` IPI and `mtimecmp[0]` machine timer IRQ verified by `emulator/tests/run_wp1.sh`. Virtual time is not cycle-accurate hardware time. |
+| PLIC (interrupt controller) | P0 | Yes: `IRQControllers.PlatformLevelInterruptController @ 0x0C000000`, `numberOfSources: 65`, `numberOfContexts: 4`, both harts at `[11,9]` | Same built-in type | covered | Base `0x0C000000` and 65 sources match SDK `platform.h:28` and `plic.h:71,222`. Priority/claim/complete routing still needs dedicated bare-metal IRQ tests. |
 | GPIO and FPIOA (pin mux, pads) | P1 | No. No GPIO/FPIOA instantiation in the `.repl`; no FPIOA model file | No K210 model. Generic GPIO references exist only in scripts/tests (e.g. `scripts/complex/external_control/renode_externally_controlled_gpio.resc`) | missing | Pin function selection, pad drives and interrupts are unmodelled. Needed for MaixPy/Krux board input (plan §6 P1, §9.3 "navegação por botões e touch"). |
 | SPI and flash (SPI-nor/SPI flash) | P1 | No. No SPI or flash instantiation; the demo loads an ELF from the host (`$bin`, line 6) | No K210 SPI/flash model. Flash-controller references appear only in `tests/platforms/CC2538/cc2538_flash_controller.robot` (CC2538, not K210) | missing | No SPI mode/protocol model and no emulated SPI flash, so plan §7 Etapa C (Kboot from an emulated SPI flash, slots A/B) cannot be attempted yet (plan §10 WP4). |
-| SHA-256 accelerator | P1 | No. No SHA instantiation | No SHA model file. `Lib/sha.py` is the Python standard-library `sha1` shim, unrelated | missing | Plan §3 states no SHA model exists in this platform description. The SHA accelerator must not fall back to host `hashlib` silently (plan §5 rule). KAT vectors and MMIO FIFO ordering are untested (plan §9.2). |
+| SHA-256 accelerator | P1 | Stock `.repl`: No. Project `k210_soc.repl`: **Yes** (`Miscellaneous.K210Sha256 @ 0x502C0000`, linked to `sysctl` bit 26) | Project C# model `emulator/renode/peripherals/K210Sha256.cs` | covered (project) | Pure C# FIPS 180-4 512-bit block compression over `sha_data_in1` (`0x20`), no host crypto library shortcut. Verified by `emulator/tests/run_sha256.sh` (empty, `"abc"`, 55/56/64/128-byte boundaries, `sha256_quick_init`, dynamic `sha256_update_length`, `SYSCTL` reset isolation, and RV64 `shrincs_f` 102-byte input). DMA handshake (`dma_en=1`) not modeled yet. |
 | AES accelerator | P1 | No. No AES instantiation | No AES model file. Only `licenses/aesir-license`, unrelated | missing | Plan §3 lists AES among the missing models. Required "when demanded by boot or KEF tests" (plan §6 P1); which boot path needs AES is not established from the sources read. |
 | DMA | P1 (conditional) | No. No DMA instantiation | No K210 DMA model. DMA references only in `tests/peripherals/PL330_DMA.robot` (PL330) and `scripts/complex/coral_npu/external_control/simple_dma.py` | missing | Plan §6 makes DMA conditional: only if the exercised K210 path actually uses it. Which paths those are was not determined from the sources read, so DMA stays out of the minimum until a trace shows otherwise. |
 | SD (storage) | P1 | No. No SD instantiation | No SD model file | missing | Plan §6 P1 and §9.3 "leitura de SD". No SD card/block model, so SD-backed firmware paths cannot run. |
@@ -96,7 +96,7 @@ was found. Status: `covered` = block present with a named model and visible wiri
 | KPU | P3 | No. No KPU instantiation | No KPU model file | missing | Plan §6 P3 and §1 (K210 SoC complete goal). Must remain in an explicit coverage matrix even when off the Krux path (plan §5). |
 | FFT | P3 | No. No FFT instantiation | No FFT model file | missing | Plan §6 P3. Out of the current Krux path. |
 | APU | P3 | No. No APU instantiation | No APU model file | missing | Plan §6 P3. Audio is out of the current Krux path (plan §1). |
-| Timers (beyond CLINT) | P0 | Partial. Only CLINT-backed timing exists (lines 22–26); no other timer instantiation | No additional timer model file | partial | Only the CLINT is modelled; whether the K210 has additional timer blocks was not verified against the datasheet/SDK. Timing is virtual and not cycle-accurate (plan §4.2), and per-plan §4.2 no real-time claim may be derived from default MIPS. |
+| Timers (beyond CLINT) | P0 | Partial. Only CLINT-backed timing exists; `TIMER0/1/2` (`0x502D0000..0x502F0000`, listed below from SDK `platform.h`) are not modeled yet | No additional timer model file | partial | SDK `platform.h:73-75` confirms three hardware timer blocks (`TIMER0/1/2`) beyond CLINT. Timing is virtual and not cycle-accurate (plan §4.2), and no real-time claim may be derived from default MIPS. |
 
 Rows added after reading the SDK headers at revision `02576ba67e8797444f3ee3f34c625b5ed048e707`. For
 every row below the Renode 1.17.1 platform file has no such instantiation: the file contains only
@@ -125,35 +125,27 @@ Additional P0 items from plan §6 (not in the task's row list, recorded for comp
 
 | Block | Plan priority (§6) | Present in Renode 1.17.1 platform file | Other Renode model found | Status | Note |
 |---|---|---|---|---|---|
-| Memory map and SRAM aliases | P0 | Partial — one generic `rom` of `0x2000000` (32 MiB) at `0x80000000` and `0x0` (lines 1–5) | No separate memory model file | partial | The plan itself notes the real chip has 8 MiB SRAM in regions and aliases (plan §3), which this single 32 MiB region does not represent. Whether `0x0`/`0x80000000` aliases match K210 SRAM was not verified. |
-| CSRs and reset of both harts | P0 | Partial — CPU configuration only: `cpuType`, `privilegedArchitecture: PrivilegedArchitecture.Priv1_10`, `timeProvider: clint`, `hartId` (lines 7–17). No CSR model and no explicit reset sequence | No CSR/reset model file | partial | `cpuType` lists the RV64 feature set and Zicsr/Zifencei, but CSR behaviour, trap handling and hart reset were not read from any K210 source. WP1 gate requires deterministic bare-metal execution without tags hiding essential behaviour (plan §10). |
+| Memory map and SRAM aliases | P0 | Stock `.repl`: Partial (one generic 32 MiB region at `0x80000000` and `0x0`). Project `k210_soc.repl`: **Yes** (6 MiB SRAM `0x80000000`/`0x40000000`, 2 MiB AI SRAM `0x80600000`/`0x40600000`, 128 KiB Boot ROM `0x88000000`, `0x0` unmapped) | Project platform `emulator/renode/platforms/k210_soc.repl` | covered (project) | Matches SDK `platform.h:35-54`. Verified by `emulator/tests/run_wp1.sh` (NULL load fault at `0x0` + cached/uncached alias read-write coherence on both general SRAM and AI SRAM). |
+| CSRs and reset of both harts | P0 | Partial: canonical RV64IMAFDC harts in `k210_soc.repl`, `mtvec` trap handling, `mstatus.FS`, `minstret`, dual-hart `msip` IPI verified in bare-metal suites; RISC-V ACT not run yet | Built-in `CPU.RiscV64` | partial | WP1 bare-metal tests pass on `k210_soc.repl` without tags hiding essential behaviour (`run_wp1.sh`). Full RISC-V Architectural Certification Tests (plan §9.1) remain open. |
 
 ## 4. Coverage summary
 
-- `covered` (3): UART, CLINT, PLIC — the only blocks instantiated by named models in the platform file.
-- `partial` (4): SYSCTL (tags only), timers (CLINT only), memory map/aliases (one generic 32 MiB region),
-  CSRs/hart reset (CPU configuration only).
-- `missing` (30): GPIO/FPIOA, SPI and flash, SHA-256, AES, DMA, SD, LCD/framebuffer, touch,
-  camera/DVP, PMU, I2C, I2S, KPU, FFT, APU, plus WDT0, WDT1, RTC, OTP, GPIOHS, GPIO, UART1,
-  UART2, UART3, SPI0, SPI1, SPI3, TIMER0, TIMER1 and TIMER2.
+On stock Renode 1.17.1 (`kendryte_k210.repl`): 3 covered (`UARTHS`, `CLINT`, `PLIC`), 4 partial, 30 missing.
 
-Totals: 3 covered + 4 partial + 30 missing = 37 rows (35 task rows + 2 additional §6 P0 rows).
+On project platform `emulator/renode/platforms/k210_soc.repl`:
+- `covered` (6): `UARTHS`, `CLINT`, `PLIC`, `SYSCTL` (`K210Sysctl.cs`), `SHA-256` (`K210Sha256.cs`), memory map and SRAM aliases.
+- `partial` (2): timers beyond CLINT (`TIMER0/1/2` listed separately below), CSRs/hart reset (bare-metal verified, RISC-V ACT pending).
+- `missing` (29): `GPIO`/`FPIOA`, `SPI` and flash, `AES`, `DMA`, `SD`, `LCD`/framebuffer, touch, camera/`DVP`, `PMU`, `I2C`, `I2S`, `KPU`, `FFT`, `APU`, `WDT0`, `WDT1`, `RTC`, `OTP`, `GPIOHS`, `GPIO`, `UART1`, `UART2`, `UART3`, `SPI0`, `SPI1`, `SPI3`, `TIMER0`, `TIMER1`, `TIMER2`.
 
-## 5. WP0 consequences and gaps that must close first
+Totals: 6 covered + 2 partial + 29 missing = 37 rows.
 
-1. The platform gives a working core/interrupt/console skeleton (two harts, CLINT, PLIC, SiFive UART)
-   but no board, no flash and no crypto accelerators. Booting Krux/MaixPy on it is not supported by
-   this model alone (plan §3: "o Krux não deve bootar nesse modelo sem trabalho adicional").
-2. SYSCTL is annotated but not modelled, so SDK clock/reset initialisation cannot be validated
-   (plan §6 P0, WP1). This is a prerequisite for any SPI/flash or SD work.
-3. No SPI flash model blocks plan §7 Etapa C (Kboot from emulated SPI flash with slots A/B).
-4. SHA/AES are absent, so plan §9.2 SHA requirements (vectors, ~512-bit lengths, real SHRINCS inputs,
-   consecutive operations, clock reset, FIFO order) have nothing to run against; no host-`hashlib`
-   substitution is allowed (plan §5).
-5. Only PL0/PC trace plumbing is visible in the shipped coverage script. WP0 bare-metal UART,
-   trace and snapshot runs have been executed (see `emulator/tests/run_wp0.sh` and
-   `emulator/tests/out/`), but the broader trace, snapshot and determinism suite of plan §8 still
-   needs to be written and run.
+## 5. Next gaps to close (WP2 to WP6)
+
+1. WP0 and core WP1 SoC foundation (`k210_soc.repl`, `K210Sysctl`, `K210Sha256`, strict unmapped faults, SRAM aliases, dual-hart IPI, CLINT timer, SHA-256 KATs, RV64 `shrincs_f`) are implemented and verified (`emulator/tests/run_all.sh`).
+2. To boot MaixPy ELF (WP2, following `maixpy_main()` order): model `FPIOA`, `SPI3` + W25QXX SPI NOR flash, `DMAC`, `RTC`, `WDT0/1`, `GPIOHS`/`GPIO`, `UART1..3`, and `TIMER0..2`.
+3. To boot Krux ELF (WP3): add `AES` (`0x50450000`), `SPI0/1`, SD card block model, and LCD/framebuffer + board input for the first target board.
+4. For unmodified firmware boot (WP4): add Kboot stage 0/1 from emulated SPI flash with A/B slots.
+5. For real-device timing claims (WP6): calibrate emulated counts against physical K210 `mcycle` measurements.
 
 ## 6. What this matrix does not claim
 

@@ -1,0 +1,30 @@
+CROSS_PREFIX ?= /Users/joaorosa/.local/xpacks/riscv-none-elf-gcc/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-
+CC := $(CROSS_PREFIX)gcc
+OBJDUMP := $(CROSS_PREFIX)objdump
+
+ARCH := -march=rv64gc -mabi=lp64d -msmall-data-limit=0 -mcmodel=medany
+CFLAGS := $(ARCH) -ffreestanding -fno-builtin -O2 -Wall -Wextra -Werror
+LDFLAGS := $(ARCH) -nostdlib -nostartfiles -T link.ld -Wl,-e,_start -Wl,--no-warn-rwx-segments
+
+BUILD_DIR ?= ../build
+ELF := $(BUILD_DIR)/k210_wp1.elf
+OBJS := $(BUILD_DIR)/start_wp1.o $(BUILD_DIR)/wp1_test.o
+
+.PHONY: all clean
+
+all: $(ELF)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/start_wp1.o: start_wp1.S | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/wp1_test.o: wp1_test.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(ELF): $(OBJS) link.ld | $(BUILD_DIR)
+	$(CC) $(LDFLAGS) $(OBJS) -o $@
+
+clean:
+	rm -f $(OBJS) $(ELF)

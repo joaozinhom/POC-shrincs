@@ -1,0 +1,10 @@
+using sysbus
+
+mach create
+machine LoadPlatformDescription @emulator/renode/platforms/k210_soc.repl
+$ex=`machine SetSerialExecution True`
+sysbus UnhandledAccessBehaviour ThrowException
+sysbus LoadELF @emulator/tests/build/k210_wp1.elf
+showAnalyzer uart RawStdoutAnalyzer
+emulation RunFor "0.5s"
+quit

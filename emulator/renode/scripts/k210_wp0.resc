@@ -2,6 +2,7 @@ using sysbus
 
 mach create
 machine LoadPlatformDescription @platforms/cpus/kendryte_k210.repl
+$ex=`machine SetSerialExecution True`
 sysbus LoadELF @emulator/tests/build/k210_wp0.elf
 showAnalyzer uart RawStdoutAnalyzer
 emulation RunFor "4s"

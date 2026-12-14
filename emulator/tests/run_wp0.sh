@@ -10,7 +10,7 @@ RENODE="${RENODE:-/Users/joaorosa/.local/renode/Renode.app/Contents/MacOS/renode
 OUT=emulator/tests/out
 mkdir -p "$OUT"
 
-CROSS_PREFIX=/Users/joaorosa/.local/xpacks/riscv-none-elf-gcc/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-
+CROSS_PREFIX="${CROSS_PREFIX:-/Users/joaorosa/.local/xpacks/riscv-none-elf-gcc/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-}"
 OBJDUMP="${CROSS_PREFIX}objdump"
 
 EXPECTED_OUTPUT='BSS OK
@@ -26,7 +26,7 @@ pass() { echo "PASS: $*"; }
 run_renode() {
     local script="$1"
     local log="$2"
-    timeout 120 "$RENODE" --console --disable-xwt -p "$script" > "$log" 2>&1
+    timeout 120 "$RENODE" --console --disable-xwt -p "$script" < /dev/null > "$log" 2>&1
     local rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "ERROR: renode exit $rc for $script" >&2
@@ -54,6 +54,14 @@ if grep -n 'time[.]sleep' "$0"; then
 fi
 pass "no wall-clock sleep and no guest TX enable in the .resc scripts or run_wp0.sh"
 
+echo "== build =="
+make -C emulator/tests/bare-metal CROSS_PREFIX="$CROSS_PREFIX" clean all trap-test || fail "build failed"
+ELF=emulator/tests/build/k210_wp0.elf
+TRAP_ELF=emulator/tests/build/trap_test.elf
+[ -f "$ELF" ] || fail "ELF not built"
+[ -f "$TRAP_ELF" ] || fail "trap_test ELF not built"
+pass "build ok: $ELF and $TRAP_ELF"
+
 echo "== RENODE override =="
 WRAPPER="$OUT/renode_wrapper.sh"
 cat > "$WRAPPER" <<EOF
@@ -68,16 +76,10 @@ grep -q 'k210_wp0_trace.resc' "$OUT/renode_override.log" || fail "RENODE overrid
 [ -s "$OUT/wp0_trace.tr" ] || fail "RENODE override run produced no trace"
 pass "RENODE is overridable and was used for the override run"
 
-echo "== build =="
-make -C emulator/tests/bare-metal clean all trap-test || fail "build failed"
-ELF=emulator/tests/build/k210_wp0.elf
-[ -f "$ELF" ] || fail "ELF not built"
-pass "build ok: $ELF and trap_test.elf"
-
 UART_STORE=$("$OBJDUMP" -d "$ELF" | awk '
     /<uart_puts>:/ {infn=1; next}
     infn && /^$/ {infn=0}
-    infn && /^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+(sb|sw|sd)[[:space:]]+[^,]+,0\(/ {gsub(/:/, "", $1); print $1; exit}
+    infn && /^[[:space:]]*[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+(sb|sw|sd)[[:space:]]+[^,]+,0\(/ {gsub(/:/, "", $1); print toupper($1); exit}
 ')
 [ -n "$UART_STORE" ] || fail "could not derive the UART store PC from the ELF"
 pass "UART store PC derived from ELF: 0x${UART_STORE} (store to offset 0 inside uart_puts)"
@@ -168,11 +170,42 @@ printf '%s\n' "$EXPECTED_SUFFIX" > "$OUT/.suffix_expected"
 diff -u "$OUT/.suffix_expected" "$OUT/.suffixA_tail" > /dev/null || { diff -u "$OUT/.suffix_expected" "$OUT/.suffixA_tail" >&2; fail "restored suffix is not the expected PHASE2/K210 WP0 OK"; }
 if grep -q -E 'TRAP|BSS FAIL' "$OUT/.suffixA"; then fail "restored output contains a trap or BSS failure"; fi
 [ -s "$OUT/wp0_snapshot.save" ] || fail "snapshot file missing or empty"
-pass "snapshot saved between markers, restored twice, suffixes identical"
+[ -s "$OUT/wp0_snap_trace_a.tr" ] || fail "post-restore trace A missing or empty"
+[ -s "$OUT/wp0_snap_trace_b.tr" ] || fail "post-restore trace B missing or empty"
+SH1=$(sha256sum "$OUT/wp0_snap_trace_a.tr" | cut -d' ' -f1)
+SH2=$(sha256sum "$OUT/wp0_snap_trace_b.tr" | cut -d' ' -f1)
+[ "$SH1" = "$SH2" ] || fail "post-restore trace suffixes differ ($SH1 vs $SH2)"
+pass "snapshot saved between markers, restored twice, UART suffixes and post-restore trace suffixes identical (sha256 $SH1)"
 echo "  suffix A:"; sed 's/^/    /' "$OUT/.suffixA"
 echo "  suffix B:"; sed 's/^/    /' "$OUT/.suffixB"
 echo "  remaining suffix after the last PHASE1 marker:"; sed 's/^/    /' "$OUT/.suffixA_tail"
 echo "  snapshot bytes: $(wc -c < "$OUT/wp0_snapshot.save")"
+echo "  post-restore trace sha256: $SH1 ($(wc -c < "$OUT/wp0_snap_trace_a.tr") bytes)"
+
+echo "== write WP0 JSON manifest =="
+ELF_SHA=$(sha256sum "$ELF" | cut -d' ' -f1)
+TRAP_SHA=$(sha256sum "$TRAP_ELF" | cut -d' ' -f1)
+RENODE_VER=$("$RENODE" --version 2>&1 | head -n 1 | tr -d '\r' | sed 's/"/\\"/g')
+GCC_VER=$("${CROSS_PREFIX}gcc" --version 2>&1 | head -n 1 | tr -d '\r' | sed 's/"/\\"/g')
+cat > "$OUT/wp0_manifest.json" <<EOF
+{
+  "work_package": "WP0",
+  "platform": "platforms/cpus/kendryte_k210.repl",
+  "renode_version": "$RENODE_VER",
+  "gcc_version": "$GCC_VER",
+  "serial_execution": true,
+  "timing_note": "Virtual emulation only; not calibrated K210 hardware cycles or wall time.",
+  "artifacts": {
+    "k210_wp0_elf_sha256": "$ELF_SHA",
+    "trap_test_elf_sha256": "$TRAP_SHA",
+    "trace_sha256": "$H1",
+    "trace_bytes": $S1,
+    "snapshot_post_restore_trace_sha256": "$SH1"
+  }
+}
+EOF
+[ -s "$OUT/wp0_manifest.json" ] || fail "manifest not written"
+pass "wrote $OUT/wp0_manifest.json"
 
 echo "== full console capture: $OUT/run1.txt =="
 cat "$OUT/run1.txt"
