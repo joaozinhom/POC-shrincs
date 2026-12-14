@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "tools/verify_shrincs.py"
 APPROVED_REFERENCE_SHA256 = (
-    "b633a58f63d1799f6494209c64a6dea17445df847543540f632dffcf97d7d3dc"
+    "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"
 )
 
 

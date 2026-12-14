@@ -10,7 +10,7 @@ from pathlib import Path
 from types import ModuleType
 
 DEFAULT_REFERENCE = Path(__file__).resolve().parents[1] / "vendor/shrincs-bip/impl/shrincs.py"
-DEFAULT_REFERENCE_SHA256 = "b633a58f63d1799f6494209c64a6dea17445df847543540f632dffcf97d7d3dc"
+DEFAULT_REFERENCE_SHA256 = "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"
 MAX_MESSAGE_BYTES = 1 << 20
 MAX_CONTEXT_BYTES = 255
 MAX_SIGNATURE_BYTES = 5777

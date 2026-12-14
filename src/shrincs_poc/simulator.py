@@ -1,9 +1,30 @@
 import gc
+import hashlib
 import os
+from pathlib import Path
+import secrets
 import sys
 import time
-from pathlib import Path
 
+from .device_bridge import (
+    K210EmulatorBridge,
+    NativeCBridge,
+    POC_FXMSS_DEPTH,
+    POC_FXMSS_MAX_LEAVES,
+    POC_FXMSS_SHAPE_BALANCED,
+)
+from .export import (
+    MODE_HYBRID_P521_STATEFUL,
+    MODE_HYBRID_P521_STATELESS,
+    MODE_SHRINCS_STATEFUL,
+    MODE_SHRINCS_STATELESS,
+    SignatureEnvelope,
+    decode_envelope,
+    encode_animated_ur_parts,
+    encode_envelope,
+    export_to_sd,
+    format_review_text,
+)
 from .hardware import MockContext
 from .pages import Home, Login, MENU_CONTINUE
 
@@ -33,6 +54,15 @@ DEVICE_CONSTANTS = {
     "embed-fire": "EMBEDFIRE",
 }
 
+POC_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SD_DIR = POC_ROOT / "emulator/artifacts/sd_export"
+DEFAULT_KEF_PATH = DEFAULT_SD_DIR / "shrincs_key.kef"
+DEFAULT_KEF_PIN = b"krux-poc-pin"
+DEFAULT_KEF_SALT = b"krux-shrincs-kef-v20"
+DEFAULT_KEF_ITERS = 1000
+CTX_SHRINCS_MSG = b"krux-shrincs-message-v1"
+CTX_HYBRID_P521 = b"krux-shrincs-p521-psbt-v1"
+
 
 def resolve_device(devices, name):
     try:
@@ -50,11 +80,17 @@ def build_parser():
     )
     parser.add_argument("--device", default="amigo", choices=DEVICE_CHOICES)
     parser.add_argument("--sequence", default="")
+    parser.add_argument(
+        "--backend",
+        default="emulator",
+        choices=("emulator", "native_c"),
+        help="Crypto execution backend: emulator (K210 RV64 Renode, default) or native_c (host C)",
+    )
     return parser
 
 
 class SimulatorApp:
-    def __init__(self, device):
+    def __init__(self, device, backend="emulator", sd_dir=None, bridge=None):
         import runtime
 
         self.ctx = MockContext(device)
@@ -63,6 +99,29 @@ class SimulatorApp:
         self.running = True
         self.error = None
         self.logged_in = False
+        self.sd_dir = Path(sd_dir) if sd_dir is not None else DEFAULT_SD_DIR
+        self.kef_path = self.sd_dir / "shrincs_key.kef"
+        self.bridge = (
+            bridge
+            if bridge is not None
+            else (K210EmulatorBridge() if backend == "emulator" else NativeCBridge())
+        )
+
+        # Loaded key state (restored KEF keys start stateless-only per spec)
+        self.key_seckey = None
+        self.key_pubkey = None
+        self.key_p521_priv = None
+        self.key_p521_pub = None
+        self.key_fingerprint = None
+        self.key_bxmss8_cache = None
+        self.stateful_allowed = False
+        self.leaf_counter = 0
+
+        # Current signing flow context
+        self._sign_hybrid = False
+        self.last_exported_envelope_path = None
+        self.last_message_bytes = b""
+
         self.login = Login(self.ctx, self)
         self.home = Home(self.ctx, self)
         self.current = self.login
@@ -94,7 +153,9 @@ class SimulatorApp:
     def _run(self):
         while self.running:
             if not self.splash_shown:
-                self.ctx.display.draw_centered_text("SHRINCS POC\nSIMULATOR ONLY")
+                self.ctx.display.draw_centered_text(
+                    f"SHRINCS POC\nBackend: {self.bridge.backend_name}"
+                )
                 self.splash_shown = True
             result = self.current.run()
             if result == MENU_CONTINUE:
@@ -119,8 +180,344 @@ class SimulatorApp:
         return 2
 
     def unavailable(self):
-        self.ctx.display.draw_centered_text("Not implemented yet\n\nNo signer is included.")
+        self.ctx.display.draw_centered_text("Not implemented yet\n\nPress any key")
+        self.ctx.input.wait_for_button()
         return 0
+
+    def _show_message_and_wait(self, text):
+        self.ctx.display.draw_centered_text(text)
+        return self.ctx.input.wait_for_button()
+
+    # ==================== Key Creation / Load / Backup ====================
+
+    def create_key(self):
+        """Multi-frame camera entropy (Krux protocol) -> K210 HKDF + BXMSS-8 keygen."""
+        self.ctx.display.draw_centered_text(
+            "Create SHRINCS Key\nCapturing 2 camera frames\n(Krux CameraEntropy)\n"
+            f"Running on {self.bridge.backend_name}..."
+        )
+        # Two independent 256-bit frame digests (> 384 bits raw entropy)
+        frames = [
+            hashlib.sha256(secrets.token_bytes(64)).digest(),
+            hashlib.sha256(secrets.token_bytes(64)).digest(),
+        ]
+        seed_res = self.bridge.derive_seed_hkdf(frames)
+
+        self.ctx.display.draw_centered_text(
+            "K210 RV64 Keygen\nBXMSS depth=8 (256 leaves)\n+ P-521 hybrid key\nPlease wait..."
+        )
+        kg = self.bridge.keygen(
+            seed_res.seed, POC_FXMSS_SHAPE_BALANCED, POC_FXMSS_DEPTH
+        )
+
+        self.key_seckey = kg.seckey
+        self.key_pubkey = kg.pubkey
+        self.key_p521_priv = kg.p521_priv
+        self.key_p521_pub = kg.p521_pub
+        self.key_fingerprint = kg.fingerprint
+        self.key_bxmss8_cache = kg.bxmss8_cache
+        self.stateful_allowed = True
+        self.leaf_counter = 0
+        self.logged_in = True
+        self.current = self.home
+
+        fp_hex = kg.fingerprint.hex()[:16]
+        self._show_message_and_wait(
+            "SHRINCS Key Created!\n"
+            f"FP: {fp_hex}...\n"
+            f"Leaves: 0/{POC_FXMSS_MAX_LEAVES} (BXMSS-8)\n"
+            f"RV64 inst: {kg.minstret}\n"
+            "Press key to continue"
+        )
+        return 1
+
+    def backup_key(self):
+        """Raw KEF v20 (AES-256-GCM on K210Aes) encrypted key backup + final hash."""
+        if self.key_seckey is None or self.key_p521_priv is None:
+            self._show_message_and_wait("No key loaded\nPress any key")
+            return 0
+
+        self.ctx.display.draw_centered_text(
+            f"Encrypting raw KEF v20\non {self.bridge.backend_name}\n(K210Aes GCM)..."
+        )
+        raw_blob = self.key_seckey + self.key_p521_priv  # 82 + 66 = 148 bytes
+        iv = secrets.token_bytes(12)
+        enc = self.bridge.kef_encrypt(
+            raw_blob, DEFAULT_KEF_PIN, DEFAULT_KEF_SALT, iv, iterations=DEFAULT_KEF_ITERS
+        )
+        self.sd_dir.mkdir(parents=True, exist_ok=True)
+        self.kef_path.write_bytes(enc.data)
+
+        fp_hex = enc.fingerprint.hex()[:16]
+        self._show_message_and_wait(
+            "KEF v20 Backup Saved!\n"
+            f"File: {self.kef_path.name}\n"
+            f"Hash: {fp_hex}...\n"
+            "(TODO: 5x5 TC visual grid)\n"
+            f"RV64 inst: {enc.minstret}"
+        )
+        return 0
+
+    def load_key(self):
+        """Load raw KEF v20 backup via K210Aes decrypt (restores stateless-only per spec)."""
+        if not self.kef_path.is_file():
+            self._show_message_and_wait(
+                "No KEF backup found.\nUse 'Create SHRINCS key'\nthen 'Backup SHRINCS key'."
+            )
+            return 0
+
+        self.ctx.display.draw_centered_text(
+            f"Decrypting KEF v20\non {self.bridge.backend_name}\n(K210Aes GCM)..."
+        )
+        dec = self.bridge.kef_decrypt(
+            self.kef_path.read_bytes(),
+            DEFAULT_KEF_PIN,
+            DEFAULT_KEF_SALT,
+            iterations=DEFAULT_KEF_ITERS,
+        )
+        raw = dec.data
+        if len(raw) != 148:
+            raise ValueError(f"Unexpected KEF key payload size: {len(raw)}")
+
+        self.key_seckey = raw[:82]
+        self.key_p521_priv = raw[82:148]
+        # Extract SHRINCS 48B pubkey (pk_seed || sl_root || sf_root)
+        self.key_pubkey = self.key_seckey[32:64] + self.key_seckey[66:82]
+        # Derive P-521 pubkey via native C/P-521 helper using exact same C core
+        self.key_p521_pub = self._derive_p521_pub(self.key_p521_priv)
+        self.key_fingerprint = hashlib.sha256(self.key_pubkey).digest()
+        self.key_bxmss8_cache = None
+        # Spec safety rule: restored static backup MUST start stateless-only!
+        self.stateful_allowed = False
+        self.logged_in = True
+        self.current = self.home
+
+        fp_hex = dec.fingerprint.hex()[:16]
+        self._show_message_and_wait(
+            "KEF Key Restored!\n"
+            "Mode: STATELESS-ONLY\n"
+            f"Key hash: {fp_hex}...\n"
+            f"RV64 inst: {dec.minstret}"
+        )
+        return 1
+
+    @staticmethod
+    def _derive_p521_pub(p521_priv: bytes) -> bytes:
+        import ctypes
+
+        lib = NativeCBridge._load_lib()
+        lib.p521_pubkey_from_priv.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        lib.p521_pubkey_from_priv.restype = ctypes.c_int
+        pub = ctypes.create_string_buffer(133)
+        if lib.p521_pubkey_from_priv(p521_priv, pub) != 0:
+            raise ValueError("Invalid P-521 private key in KEF backup")
+        return pub.raw
+
+    def show_public_key(self):
+        if self.key_pubkey is None:
+            self._show_message_and_wait("No key loaded")
+            return 0
+        sh_fp = hashlib.sha256(self.key_pubkey).hexdigest()[:16]
+        p5_fp = (
+            hashlib.sha256(self.key_p521_pub).hexdigest()[:16]
+            if self.key_p521_pub
+            else "none"
+        )
+        mode_str = (
+            f"Stateful {self.leaf_counter}/{POC_FXMSS_MAX_LEAVES}"
+            if self.stateful_allowed
+            else "Stateless-only (restored)"
+        )
+        self._show_message_and_wait(
+            "Public Key Fingerprints\n"
+            f"SHRINCS: {sh_fp}...\n"
+            f"P-521:   {p5_fp}...\n"
+            f"State: {mode_str}"
+        )
+        return 0
+
+    # ==================== Signing & Export (SD + Animated UR QR) ====================
+
+    def sign_shrincs_message(self):
+        self._sign_hybrid = False
+        return self.show_message_source()
+
+    def sign_hybrid_p521(self):
+        self._sign_hybrid = True
+        return self.show_message_source()
+
+    def load_message_camera(self):
+        msg = b"Krux SHRINCS camera QR message"
+        return self._review_sign_and_export(msg, source="camera")
+
+    def load_message_sd(self):
+        self.sd_dir.mkdir(parents=True, exist_ok=True)
+        msg_path = self.sd_dir / "message.txt"
+        if not msg_path.is_file():
+            msg_path.write_bytes(b"Krux SHRINCS SD card message")
+        return self._review_sign_and_export(msg_path.read_bytes(), source="sd")
+
+    def load_message_overflow(self):
+        # Deliberately >96 chars to exercise decision #9 (show final hashes only on overflow)
+        msg = (
+            b"PSBT_OVERFLOW_PAYLOAD:" + b"0123456789abcdef" * 16
+        )
+        return self._review_sign_and_export(msg, source="overflow")
+
+    def _review_sign_and_export(self, message: bytes, source: str):
+        if self.key_seckey is None:
+            self._show_message_and_wait("No key loaded")
+            return 0
+
+        ctx = CTX_HYBRID_P521 if self._sign_hybrid else CTX_SHRINCS_MSG
+        mode_label = "SHRINCS+P-521 (PSBT)" if self._sign_hybrid else "SHRINCS Message"
+        review = format_review_text(message, ctx, mode_label)
+        action = self._show_message_and_wait(
+            review + "\n\nENTER=Sign  BACK=Cancel"
+        )
+        if action == "back":
+            return 0
+
+        use_sf = self.stateful_allowed and (self.leaf_counter < POC_FXMSS_MAX_LEAVES)
+        self.ctx.display.draw_centered_text(
+            f"Signing on {self.bridge.backend_name}\n"
+            f"Mode: {'STATEFUL (Store-then-Sign)' if use_sf else 'STATELESS (5777B)'}\n"
+            "Please wait..."
+        )
+        if self._sign_hybrid:
+            res = self.bridge.sign_hybrid_p521(
+                self.key_seckey,
+                self.key_p521_priv,
+                self.key_p521_pub,
+                message,
+                ctx=ctx,
+                use_stateful=use_sf,
+                use_flash_store_then_sign=use_sf,
+                state_ctr=self.leaf_counter,
+                bxmss8_cache=self.key_bxmss8_cache,
+            )
+            env_mode = (
+                MODE_HYBRID_P521_STATEFUL if res.was_stateful else MODE_HYBRID_P521_STATELESS
+            )
+            raw_sig = res.shrincs_sig + (res.p521_sig or b"")
+        else:
+            res = self.bridge.sign_shrincs(
+                self.key_seckey,
+                message,
+                ctx=ctx,
+                use_stateful=use_sf,
+                use_flash_store_then_sign=use_sf,
+                state_ctr=self.leaf_counter,
+                bxmss8_cache=self.key_bxmss8_cache,
+            )
+            env_mode = (
+                MODE_SHRINCS_STATEFUL if res.was_stateful else MODE_SHRINCS_STATELESS
+            )
+            raw_sig = res.shrincs_sig
+
+        if res.was_stateful:
+            self.leaf_counter = res.new_flash_ctr
+
+        env = SignatureEnvelope(
+            mode=env_mode,
+            pubkey=self.key_pubkey,
+            p521_pub=self.key_p521_pub if self._sign_hybrid else None,
+            ctx=ctx,
+            msg_sha256=hashlib.sha256(message).digest(),
+            shrincs_sig=res.shrincs_sig,
+            p521_sig=res.p521_sig,
+        )
+        stem = f"{'hybrid' if self._sign_hybrid else 'shrincs'}_{source}_leaf{res.used_leaf_ctr}"
+        paths = export_to_sd(
+            self.sd_dir,
+            stem,
+            raw_sig,
+            env,
+            {
+                "backend": res.backend,
+                "hybrid_p521": self._sign_hybrid,
+                "was_stateful": res.was_stateful,
+                "used_leaf_ctr": res.used_leaf_ctr,
+                "new_flash_ctr": res.new_flash_ctr,
+                "self_verified": res.self_verified,
+                "shrincs_sig_bytes": len(res.shrincs_sig),
+                "p521_sig_bytes": len(res.p521_sig) if res.p521_sig else 0,
+                "minstret": res.minstret,
+                "sha256_stats": res.sha256_stats,
+                "msg_sha256": hashlib.sha256(message).hexdigest(),
+                "ctx_hex": ctx.hex(),
+            },
+        )
+        self.last_exported_envelope_path = paths["envelope"]
+        self.last_message_bytes = message
+
+        # Animated UR QR parts for both raw signature and versioned envelope
+        env_parts = encode_animated_ur_parts(encode_envelope(env), max_fragment_len=200)
+        raw_parts = encode_animated_ur_parts(raw_sig, max_fragment_len=200)
+        self._show_message_and_wait(
+            "Signed & Self-Verified!\n"
+            f"Sig: {len(raw_sig)}B ({'SF' if res.was_stateful else 'SL'})\n"
+            f"SD: {paths['envelope'].name}\n"
+            f"UR QR: {len(raw_parts)} raw / {len(env_parts)} env\n"
+            f"RV64 inst: {res.minstret}"
+        )
+
+        # Render animated UR QR frames on display (if draw_qr available)
+        if hasattr(self.ctx.display, "draw_qr") and env_parts:
+            idx = 0
+            while self.running:
+                self.ctx.display.draw_qr(
+                    env_parts[idx],
+                    subtitle=f"UR {idx + 1}/{len(env_parts)} ({len(raw_sig)}B)\nNEXT=frame BACK=done",
+                )
+                act = self.ctx.input.wait_for_button()
+                if act in ("back", "select"):
+                    break
+                idx = (idx + 1) % len(env_parts)
+        return 0
+
+    def verify_signature(self):
+        """Verify latest exported signature envelope on K210 RV64."""
+        if (
+            self.last_exported_envelope_path is None
+            or not self.last_exported_envelope_path.is_file()
+        ):
+            self._show_message_and_wait(
+                "No exported signature yet.\nSign a message first."
+            )
+            return 0
+
+        env = decode_envelope(self.last_exported_envelope_path.read_bytes())
+        message = self.last_message_bytes
+        self.ctx.display.draw_centered_text(
+            f"Verifying on {self.bridge.backend_name}..."
+        )
+        if env.p521_sig is not None and env.p521_pub is not None:
+            vres = self.bridge.verify_hybrid_p521(
+                env.pubkey,
+                env.p521_pub,
+                message,
+                env.shrincs_sig,
+                env.p521_sig,
+                ctx=env.ctx,
+            )
+            detail = f"SHRINCS={vres.shrincs_valid} P521={vres.p521_valid}"
+        else:
+            vres = self.bridge.verify_shrincs(
+                env.pubkey, message, env.shrincs_sig, ctx=env.ctx
+            )
+            detail = f"SHRINCS={vres.shrincs_valid}"
+
+        verdict = "VALID" if vres.valid else "INVALID"
+        self._show_message_and_wait(
+            f"Verify: {verdict}\n"
+            f"{detail}\n"
+            f"RV64 inst: {vres.minstret}\n"
+            "Press key to continue"
+        )
+        return 0
+
+    # ==================== Navigation Helpers ====================
 
     def show_tree(self, title, labels):
         self.ctx.display.draw_centered_text(title + "\n\n" + " > ".join(labels))
@@ -157,7 +554,7 @@ class SimulatorApp:
         self.ctx.display.draw_menu(title, labels, selected)
 
 
-def run(device, sequence=""):
+def run(device, sequence="", backend="emulator"):
     import pygame as pg
     from kruxsim import events, devices
 
@@ -183,7 +580,7 @@ def run(device, sequence=""):
     if sequence_executor:
         runtime.register_sequence_executor(sequence_executor)
 
-    app = SimulatorApp(device)
+    app = SimulatorApp(device, backend=backend)
     if sequence_executor:
         app.ctx.input.sequence = sequence_executor
         app.ctx.input.sequence_board_config = app.board_config
@@ -250,7 +647,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     from kruxsim import devices
 
-    run(resolve_device(devices, args.device), args.sequence)
+    run(resolve_device(devices, args.device), args.sequence, backend=args.backend)
     return 0
 
 

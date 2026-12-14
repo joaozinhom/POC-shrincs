@@ -1,0 +1,21 @@
+# K210 RV64 SHRINCS RPC runner on k210_amigo.repl (strict deterministic mode)
+# Expected monitor variables set before including this script:
+#   $elf_path, $req_path, $flash_path, $vtime
+# Expected environment variables:
+#   K210_RESP_PATH, K210_RESP_LEN
+
+mach create "k210"
+machine LoadPlatformDescription @emulator/renode/platforms/k210_amigo.repl
+$ex=`machine SetSerialExecution True`
+sysbus UnhandledAccessBehaviour ThrowException
+showAnalyzer uart
+
+sysbus LoadELF $elf_path
+sysbus LoadBinary $req_path 0x80400000
+spi3 LoadFlashBinary 0 $flash_path 0x00700000
+emulation RunFor $vtime
+spi3 DumpFlashBinary 0 $flash_path 0x00700000 0x1000
+python "import os, System; b = self.Machine.SystemBus.ReadBytes(0x80420000, int(os.environ['K210_RESP_LEN'])); System.IO.File.WriteAllBytes(os.environ['K210_RESP_PATH'], b)"
+sha256 GetStats
+aes GetStats
+quit

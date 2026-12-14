@@ -405,15 +405,13 @@ O diretório `simulator/` atual permanece intacto até haver substituto funciona
 - tentar modelar KPU e todos os periféricos antes de fechar o caminho do Krux;
 - chamar boot por ELF de validação do firmware completo.
 
-## 13. Decisões para fechar antes da implementação
+## 13. Decisões fechadas (aprovadas em 2026-12-14)
 
-1. Adotar o Renode como base, em vez de escrever um emulador do zero?
-2. Assumir K210 para Krux como primeira entrega, mantendo K210 SoC completo como programa maior?
-3. Qual placa vem primeiro? Candidatas: Amigo, por já ser o alvo principal do POC, ou M5StickV, por ser menor e usar botões.
-4. Aceitar fidelidade funcional e traces exatos como primeira meta, deixando precisão de ciclos para uma fase calibrada?
-5. Manter o emulador neste repositório em `emulator/` ou criar um projeto companheiro desde o início, com intenção de contribuição ao Krux/Renode?
-
-Recomendação atual: Renode, K210 para Krux primeiro, Amigo como primeira placa após os testes de SoC, sem promessa inicial de cycle accuracy, e diretório `emulator/` separado do simulador Python atual.
+1. **Adotar o Renode como base:** fechado (Renode 1.17.1 fixado).
+2. **K210 para Krux como primeira entrega:** fechado, mantendo K210 SoC completo rastreado em `emulator/docs/gap-matrix.md`.
+3. **Primeira placa:** fechado (`k210_amigo.repl` / Sipeed Maix Amigo).
+4. **Fidelidade funcional e traces exatos antes de cycle accuracy:** fechado (calibração temporal condicionada à medição física `mcycle` no WP6 via `calibrate.py`).
+5. **Diretório `emulator/` neste repositório:** fechado, separado do simulador Python `simulator/`.
 
 ## 14. Fontes consultadas
 

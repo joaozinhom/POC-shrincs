@@ -33,6 +33,7 @@ STRICT_UNHANDLED_SCRIPTS = (
     "k210_wp4_fallback_b.resc",
     "k210_wp4_corrupt_both.resc",
     "k210_wp5_bench.resc",
+    "k210_shrincs_rpc.resc",
 )
 
 

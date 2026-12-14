@@ -7,11 +7,15 @@ LOGIN_LABELS = (
 )
 HOME_LABELS = (
     "Backup SHRINCS key",
-    "Extended Public Key",
-    "Wallet",
-    "Address",
+    "Public key",
     "Sign",
+    "Verify signature",
     "Shutdown",
 )
-SIGN_LABELS = ("Message", "Back")
-MESSAGE_SOURCE_LABELS = ("Load from camera", "Load from SD card", "Back")
+SIGN_LABELS = ("SHRINCS Message", "SHRINCS + P-521", "Back")
+MESSAGE_SOURCE_LABELS = (
+    "Load from camera",
+    "Load from SD card",
+    "Test overflow msg",
+    "Back",
+)

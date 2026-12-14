@@ -20,6 +20,7 @@ namespace Antmicro.Renode.Peripherals.SPI
     public interface IK210FlashDevice : IK210SpiDevice
     {
         void LoadBinary(string path, uint offset = 0);
+        void DumpBinary(string path, uint offset, uint length);
         void WriteByte(uint offset, byte value);
     }
 
@@ -58,6 +59,18 @@ namespace Antmicro.Renode.Peripherals.SPI
             if (devices.TryGetValue(chipSelect, out var dev) && dev is IK210FlashDevice flash)
             {
                 flash.LoadBinary(path, offset);
+            }
+            else
+            {
+                this.Log(LogLevel.Error, "No IK210FlashDevice attached on CS {0}", chipSelect);
+            }
+        }
+
+        public void DumpFlashBinary(int chipSelect, string path, uint offset, uint length)
+        {
+            if (devices.TryGetValue(chipSelect, out var dev) && dev is IK210FlashDevice flash)
+            {
+                flash.DumpBinary(path, offset, length);
             }
             else
             {

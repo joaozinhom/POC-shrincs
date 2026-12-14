@@ -17,7 +17,17 @@ Requested file: `../Downloads/SHRINCS-Security-Analysis.pdf`.
 
 ## Normative source pins
 
-Reviewed upstream SHRINCS BIP repository commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8` (Dec. 7, 2026, prepared for BIP submission), linked directly from the Delving Bitcoin design post. SHA-256 and exact sizes fetched from raw URLs:
+**Active POC pin (approved 2026-12-14):** migrated to the newest local `shrincs-bip` checkout (`/Users/joaorosa/shrincs-bip`):
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `SHRINCS.md` | 181,447 | `6f2c26c31a21a8527ecec1ea47a0947054ca9b8eb1d365db68a89cb58a1a3df3` |
+| `impl/shrincs.py` | 74,789 | `37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020` |
+| `docs/state.md` | 13,297 | `bc3e2da0e97c83e34f27ecd639478bf215a1a7f698034f62cd8d0a90e1eeb641` |
+
+Verified deltas in `37fd6d8a...` vs the earlier Dec. 7 baseline (`f6ec72bc`): explicit `Result`/`Err` error dataclasses (`InvalidFxmssStructure`, `WotsCGrindExhausted`, `ContextTooLong`), strict rejection of `tree_depth == 0` in `shrincs_keygen` and `shrincs_sign`, `BXMSS_MAX_DEPTH = 64`, `FXMSS_INDEX_BITS = 64`, `WotsCPrf` packing `(tree_shape << 24) + (tree_depth << 16)` in `word1`, and `H_grind` hashing 116 bytes. All 12 ADRS type flags (`0..6, 16..18, 21, 22`) and `shrincs_f` 102-byte input format match `src/shrincs_core/primitives.c`.
+
+**Superseded historical baseline** (commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, Dec. 7, 2026):
 
 | File | Bytes | SHA-256 |
 |---|---:|---|
@@ -25,7 +35,7 @@ Reviewed upstream SHRINCS BIP repository commit `f6ec72bce4835a4b881a759c464c34c
 | `impl/shrincs.py` | 71,077 | `b633a58f63d1799f6494209c64a6dea17445df847543540f632dffcf97d7d3dc` |
 | `docs/state.md` | 13,281 | `c7dc3dd9c56e0080dfbaf23ea7d28505a016b022e1016f3fc9da47c8f67c265f` |
 
-The state guide hash matches the plan's prior pinned state-guide hash, but spec/reference hashes differ. This is a precisely named, reviewed source revision and can be proposed as the implementation baseline; accepting it as baseline is still an explicit pin decision. Reference and state-guide headers warn the implementation provides no real state management, does not erase/protect secrets, and is demonstration-only.
+Reference and state-guide headers warn the implementation provides no real state management, does not erase/protect secrets, and is demonstration-only. All POC workarounds and non-production limits are tracked in `docs/process.md`.
 
 ## SHRINCS construction and format
 
@@ -55,6 +65,11 @@ Krux/MaixPy has MicroPython native C modules (e.g. `secp256k1-embedded/mpy/libse
 
 The local analysis draft is not normative and itself says unaudited/not for deployment. The benchmark reports stateful timings by tree profile, and the paper's BXMSS-20 timing depends on keeping about 32 MiB of nodes in memory, a separate profile from 256-leaf UXMSS/BXMSS-8. Treat all timings as source-reported examples only, not K210 measurements. Current POC has no key generator, secret seed entropy design, durable rollback-resistant state, P-521 code, or Bitcoin consensus integration. It does contain `src/shrincs_core/primitives.c` (the `shrincs_f` and `shrincs_address_pack` primitives) and the host Python POC `src/shrincs_poc/`; neither provides key generation, entropy design, state management or device signing.
 
-## Proposed next gate
+## Approved POC decisions and next gate
 
-Before code, accept the pinned SHRINCS BIP revision and select the proposed P-521 construction; distinguish standalone benchmark ECDSA P-521 from any SHRINCS+P-521 hybrid, whose curve signature algorithm, key derivation, digest, serialization, and verification rules need a concrete source. The upstream BIP describes a simple both-required concatenation in general terms, but has no P-521-specific construction. Keep stateful crypto APIs explicit-counter/test-only until a real rollback-resistant storage backend is separately designed. Avoid a firmware build/flash or claims of device performance until a device action is explicitly approved and measured.
+As of 2026-12-14, the POC draft decisions are closed (see `docs/implementation-plan.md` §7 and `docs/process.md`):
+- Active SHRINCS reference pin: newest local revision `37fd6d8a...` (`impl/shrincs.py`).
+- Fixed FXMSS profile for K210 POC: **BXMSS depth 8** (`256` leaves, constant `660`-byte stateful signatures, `5,777`-byte stateless fallback).
+- Hybrid button: experimental `SHRINCS + P-521` (`secp521r1`, matching the SeedSigner POC and Delving Bitcoin Tripwire discussions) using the benchmark ECDSA+SHA-512 black-box concatenation convention, explicitly labeled non-normative until an upstream hybrid BIP exists.
+- Stateful signing draft: strict store-then-sign persistence on K210 flash/SD with loud POC rollback warning (non-SE media cannot prevent physical rollback).
+- Implementation layering: 100% C cryptographic core (`src/shrincs_core/`) with Python bindings; UX/window/device logic in Python (`src/shrincs_poc/`). Avoid physical flash or real-time wall-clock claims until explicitly authorized and calibrated (WP6).

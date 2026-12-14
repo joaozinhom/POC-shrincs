@@ -45,6 +45,17 @@ namespace Antmicro.Renode.Peripherals.SPI
             Array.Copy(data, 0, flash, (int)offset, data.Length);
         }
 
+        public void DumpBinary(string path, uint offset, uint length)
+        {
+            if ((long)offset + length > flash.Length)
+            {
+                throw new ArgumentException($"Dump exceeds flash size ({offset} + {length} > {flash.Length})");
+            }
+            byte[] slice = new byte[length];
+            Array.Copy(flash, (int)offset, slice, 0, (int)length);
+            File.WriteAllBytes(path, slice);
+        }
+
         public void WriteByte(uint offset, byte value)
         {
             if (offset < flash.Length)

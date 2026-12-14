@@ -52,24 +52,24 @@ class SimulatorUiTests(unittest.TestCase):
             HOME_LABELS,
             (
                 "Backup SHRINCS key",
-                "Extended Public Key",
-                "Wallet",
-                "Address",
+                "Public key",
                 "Sign",
+                "Verify signature",
                 "Shutdown",
             ),
         )
 
-    def test_sign_menu_is_message_then_back(self):
-        self.assertEqual(SIGN_LABELS, ("Message", "Back"))
+    def test_sign_menu_is_shrincs_message_hybrid_p521_then_back(self):
+        self.assertEqual(SIGN_LABELS, ("SHRINCS Message", "SHRINCS + P-521", "Back"))
 
-    def test_sign_menu_message_and_back_still_work(self):
+    def test_sign_menu_message_hybrid_and_back_still_work(self):
         from shrincs_poc.pages import Sign
 
         def page_with(actions):
             app = mock.Mock()
             app.running = True
-            app.show_message_source.return_value = 0
+            app.sign_shrincs_message.return_value = 0
+            app.sign_hybrid_p521.return_value = 0
             app.show_home.return_value = 0
             page = Sign(mock.Mock(), app)
             page.ctx.input.next_action.side_effect = actions
@@ -77,12 +77,16 @@ class SimulatorUiTests(unittest.TestCase):
 
         page, app = page_with(["select"])
         self.assertEqual(page.run(), 0)
-        app.show_message_source.assert_called_once()
-        app.show_home.assert_not_called()
+        app.sign_shrincs_message.assert_called_once()
+        app.sign_hybrid_p521.assert_not_called()
+
+        page, app = page_with(["next", "select"])
+        self.assertEqual(page.run(), 0)
+        app.sign_hybrid_p521.assert_called_once()
 
         page, app = page_with(["back"])
         self.assertEqual(page.run(), 1)
-        app.show_message_source.assert_not_called()
+        app.sign_shrincs_message.assert_not_called()
         app.show_home.assert_not_called()
 
     def test_every_cli_device_name_maps_to_a_real_krux_constant(self):
@@ -126,7 +130,7 @@ class SimulatorUiTests(unittest.TestCase):
     def test_message_menu_matches_krux_source_selection_flow(self):
         self.assertEqual(
             MESSAGE_SOURCE_LABELS,
-            ("Load from camera", "Load from SD card", "Back"),
+            ("Load from camera", "Load from SD card", "Test overflow msg", "Back"),
         )
 
     def test_selecting_disabled_menu_item_does_not_invoke_callback(self):

@@ -6,34 +6,36 @@ Status: research POC with host verifier adapter, standalone Python UI simulator,
 
 ## Current safety boundary
 
-The POC is stateless-only until an approved rollback-resistant state backend exists. A KEF-encrypted SD backup is not rollback-resistant. The static key backup must never contain a state counter. Restored/imported keys start stateless-only. The proposed `Update state backup` button is therefore intentionally omitted; there is no safe stateful counter to back up or restore.
+All 10 POC design decisions are locked in `docs/implementation-plan.md`, and every intentional POC shortcut or non-production boundary is documented in `docs/process.md`:
 
-No Bitcoin transaction authorization is implemented. Phase 1 proposes exact-byte message signing only, with the verifier/context parameters shown before confirmation.
+- **Stateful draft (Store-then-Sign) + stateless fallback:** the POC includes a draft stateful path fixing **BXMSS depth 8 (256 leaves, 660-byte signature)** on Krux SD card or internal flash, committing the incremented state *before* signing (burning the leaf on interruption per `docs/state.md`). Because K210 flash/SD lacks hardware rollback protection, restored backups always start stateless-only and stateful mode is strictly research-only.
+- **Dual signing paths:** pure SHRINCS message signing per spec (`b"krux-shrincs-message-v1"`, no PSBT required) plus an experimental **`SHRINCS + P-521`** (`secp521r1`) PSBT-like button matching the SeedSigner / Delving Bitcoin Tripwire discussions.
+- **Architecture:** 100% native C crypto core (`src/shrincs_core/`) with Python bindings; UX, window flows, and device logic in Python (`src/shrincs_poc/`) mirroring Krux.
+- **Keys & backup:** multi-frame camera entropy following Krux's `CameraEntropy` protocol (48-byte seed), raw KEF encrypted backup (no BIP39) with final hash fingerprint (future TODO: Krux Tamper Check 5x5 visual fingerprint), hash-only review on screen overflow, and raw + versioned envelope export over both SD card and animated QR (UR/BBQr).
 
-## Navigation proposal
+## Navigation specification
 
-The tree keeps Krux's Login/Home/Menu split while removing unrelated functions:
+The tree keeps Krux's Login/Home/Menu split while focusing on SHRINCS research flows:
 
 ```text
 Boot
 ├── Splash
 ├── Experimental SHRINCS disclaimer
 └── Login
-    ├── Load SHRINCS key
-    ├── Create SHRINCS key [blocked pending entropy design]
+    ├── Load SHRINCS key (raw KEF + final hash fingerprint)
+    ├── Create SHRINCS key (multi-frame camera entropy)
     ├── Verify signature
     └── Shutdown / Reboot
 
 Home (key loaded)
-├── Backup SHRINCS key [static secret only, KEF encrypted]
+├── Backup SHRINCS key (raw KEF encrypted, no BIP39 + final hash fingerprint)
 ├── Public key
 ├── Sign
-│   └── Message
+│   ├── SHRINCS Message (pure spec, no PSBT)
+│   └── SHRINCS + P-521 (experimental PSBT-like flow)
 ├── Verify signature
 └── Shutdown / Reboot
 ```
-
-This is a proposed SHRINCS-only adaptation, not a byte-for-byte copy of the full Krux menu tree. Stateful signing and its counter/status/backup controls are absent while the backend is unapproved.
 
 ## Development environment
 
@@ -67,7 +69,7 @@ python3 tools/verify_shrincs.py \
   --signature signature.bin
 ```
 
-The default expected reference SHA-256 is the approved baseline `b633a58f...` (upstream commit `f6ec72bc`, `impl/shrincs.py` at 71,077 bytes). The local checkout at `/Users/joaorosa/shrincs-bip` has hash `37fd6d8a...` (74,789 bytes), which is not the baseline. No vendored copy of the baseline exists in this repository yet (`vendor/` is absent). The CLI exits 0 for a valid signature, 1 for an invalid signature, and 2 for input/source errors. See `python3 tools/verify_shrincs.py --help`.
+The default expected reference SHA-256 is the active pinned revision `37fd6d8a...` (`/Users/joaorosa/shrincs-bip/impl/shrincs.py`, 74,789 bytes; migrated from the superseded `f6ec72bc` baseline `b633a58f...`). No vendored copy exists in this repository yet (`vendor/` is absent). The CLI exits 0 for a valid signature, 1 for an invalid signature, and 2 for input/source errors. See `python3 tools/verify_shrincs.py --help`.
 
 ## K210 full-system emulator (Renode)
 
@@ -98,10 +100,11 @@ Key paths in this repository:
 - `tests/` - Krux-style `pytest` unit test suite (109 tests covering native C core, UI pages/hardware/QR, simulator flows, verifier CLI, emulator guardrails, Kboot flash builder, and WP6 calibration).
 - `docs/k210-emulator-plan.md` - the Portuguese emulator plan (WP0 to WP6).
 - `docs/shrincs-source-audit.md` - the SHRINCS source audit.
-- `docs/implementation-plan.md` - the POC plan, source pins and test coverage.
+- `docs/implementation-plan.md` - the finalized POC plan, source pins, and locked decisions.
+- `docs/process.md` - engineering log of all POC trade-offs, workarounds, and non-production limits.
 - `docs/gemini-audit.md` - K210 emulator and documentation audit report.
 - `docs/gitcommits.md` - suggested rebase commit messages and descriptions for commit history cleanup.
 
-## Review gates
+## Research boundary
 
-Before device implementation, joaozinho must decide the items in `docs/implementation-plan.md`, especially entropy construction, fixed tree structure, Python-vs-C boundary, context bytes, export format, and whether stateful signing is ever in scope. Source drift is also a gate. No packages are installed and no hardware action is authorized by this scaffold.
+All 10 design decisions for the POC draft are finalized in `docs/implementation-plan.md` and `docs/process.md`. No packages are installed implicitly and no physical hardware action is authorized without explicit approval.

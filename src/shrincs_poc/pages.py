@@ -69,9 +69,9 @@ class Login(Page):
             "Login",
             LOGIN_LABELS,
             [
-                self.app.unavailable,
-                self.app.unavailable,
-                self.app.unavailable,
+                self.app.load_key,
+                self.app.create_key,
+                self.app.verify_signature,
                 self.app.show_preview,
                 self.app.shutdown,
             ],
@@ -86,11 +86,10 @@ class Home(Page):
             "Home",
             HOME_LABELS,
             [
-                self.app.unavailable,
-                self.app.unavailable,
-                self.app.unavailable,
-                self.app.unavailable,
+                self.app.backup_key,
+                self.app.show_public_key,
                 self.app.show_sign,
+                self.app.verify_signature,
                 self.app.shutdown,
             ],
         )
@@ -103,8 +102,12 @@ class Sign(Page):
             self,
             "Sign",
             SIGN_LABELS,
-            [self.app.show_message_source, self.app.show_home],
-            back_index=1,
+            [
+                self.app.sign_shrincs_message,
+                self.app.sign_hybrid_p521,
+                self.app.show_home,
+            ],
+            back_index=2,
         )
 
 
@@ -115,8 +118,13 @@ class MessageSource(Page):
             self,
             "Load message",
             MESSAGE_SOURCE_LABELS,
-            [self.app.unavailable, self.app.unavailable, self.app.show_sign],
-            back_index=2,
+            [
+                self.app.load_message_camera,
+                self.app.load_message_sd,
+                self.app.load_message_overflow,
+                self.app.show_sign,
+            ],
+            back_index=3,
         )
 
 

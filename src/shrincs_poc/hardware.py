@@ -114,6 +114,45 @@ class Display:
                 text_y += font_height
         self._refresh()
 
+    @_surface_locked
+    def draw_qr(self, data, subtitle=""):
+        import pyqrcode
+        import pygame as pg
+        import runtime
+        from kruxsim import devices
+
+        lcd = runtime.LCD
+        board = runtime.BOARD_CONFIG
+        font = devices.load_font(board["type"])[0]
+        self.surface.fill((255, 255, 255))
+
+        qr = pyqrcode.create(data, error="L")
+        lines = [row for row in qr.text(quiet_zone=2).splitlines() if row]
+        modules = max(1, len(lines))
+        caption_h = font.get_sized_height() * 2 + 8
+        avail = max(32, min(self.width, self.height - caption_h))
+        cell = max(1, avail // modules)
+        qr_px = cell * modules
+        ox = max(0, (self.width - qr_px) // 2)
+        oy = max(0, (self.height - caption_h - qr_px) // 2)
+        for r, row in enumerate(lines):
+            for c, ch in enumerate(row):
+                if ch == "1":
+                    pg.draw.rect(
+                        self.surface, (0, 0, 0), (ox + c * cell, oy + r * cell, cell, cell)
+                    )
+        if subtitle:
+            pg.draw.rect(
+                self.surface, (0, 0, 0), (0, self.height - caption_h, self.width, caption_h)
+            )
+            y = self.height - caption_h + 4
+            for line in str(subtitle).splitlines()[:2]:
+                rendered, _ = font.render(line, lcd.rgb565torgb888(0xFFFF))
+                x = max(4, (self.width - rendered.get_width()) // 2)
+                self.surface.blit(rendered, (x, y))
+                y += font.get_sized_height()
+        self._refresh()
+
     @staticmethod
     def _wrap(text, max_chars):
         words = text.split()

@@ -191,3 +191,80 @@ def test_qr_decoder_installs_opencv_shim_and_handles_payloads(mocker):
     results = decode(dummy)
     assert len(results) == 1
     assert results[0].data == b"ur:bytes/test-payload"
+
+
+def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
+    from shrincs_poc.device_bridge import NativeCBridge
+    from shrincs_poc.export import decode_envelope, encode_animated_ur_parts, format_review_text
+    from shrincs_poc.simulator import SimulatorApp
+
+    # Verify overflow review shows hashes only (decision #9)
+    short_txt = format_review_text(b"hello", b"ctx", "SHRINCS")
+    assert "hello" in short_txt
+    long_txt = format_review_text(b"A" * 200, b"ctx", "SHRINCS")
+    assert "Overflow (200B) - hashes only" in long_txt
+    assert "AAAA" not in long_txt
+
+    app = SimulatorApp.__new__(SimulatorApp)
+    app.ctx = mocker.Mock()
+    app.ctx.input.wait_for_button.return_value = "select"
+    app.running = True
+    app.error = None
+    app.logged_in = False
+    app.sd_dir = tmp_path / "sd"
+    app.kef_path = app.sd_dir / "shrincs_key.kef"
+    app.bridge = NativeCBridge()
+    app.key_seckey = None
+    app.key_pubkey = None
+    app.key_p521_priv = None
+    app.key_p521_pub = None
+    app.key_fingerprint = None
+    app.key_bxmss8_cache = None
+    app.stateful_allowed = False
+    app.leaf_counter = 0
+    app._sign_hybrid = False
+    app.last_exported_envelope_path = None
+    app.last_message_bytes = b""
+    app.login = mocker.Mock()
+    app.home = mocker.Mock()
+    app.current = app.login
+
+    # 1. Create SHRINCS key -> logs in with stateful BXMSS-8 enabled
+    assert app.create_key() == 1
+    assert app.logged_in is True
+    assert app.stateful_allowed is True
+    assert len(app.key_seckey) == 82
+    assert len(app.key_pubkey) == 48
+    assert len(app.key_p521_pub) == 133
+
+    # 2. Backup raw KEF v20
+    assert app.backup_key() == 0
+    assert app.kef_path.is_file()
+
+    # 3. Sign pure SHRINCS message (stateful leaf 0) + SD export + animated UR QR
+    app._sign_hybrid = False
+    assert app.load_message_sd() == 0
+    assert app.leaf_counter == 1
+    assert app.last_exported_envelope_path is not None
+    env = decode_envelope(app.last_exported_envelope_path.read_bytes())
+    assert len(env.shrincs_sig) == 660
+    assert env.p521_sig is None
+    assert len(encode_animated_ur_parts(env.shrincs_sig)) >= 3
+
+    # 4. Sign hybrid SHRINCS + P-521 overflow payload (stateful leaf 1)
+    app._sign_hybrid = True
+    assert app.load_message_overflow() == 0
+    assert app.leaf_counter == 2
+    hyb_env = decode_envelope(app.last_exported_envelope_path.read_bytes())
+    assert len(hyb_env.shrincs_sig) == 660
+    assert hyb_env.p521_sig is not None and len(hyb_env.p521_sig) == 132
+
+    # 5. Verify hybrid signature
+    assert app.verify_signature() == 0
+    last_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Verify: VALID" in last_text
+
+    # 6. Restore from KEF backup -> MUST start stateless-only per spec!
+    assert app.load_key() == 1
+    assert app.stateful_allowed is False
+
