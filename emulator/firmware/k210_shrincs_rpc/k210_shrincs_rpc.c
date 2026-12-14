@@ -152,6 +152,17 @@ static void uart_put_i32(int32_t v) {
     }
 }
 
+static void rpc_progress_cb(void *user_ctx, const char *stage, uint32_t done, uint32_t total) {
+    (void)user_ctx;
+    uart_puts("KRUX_PROG stage=");
+    uart_puts(stage);
+    uart_puts(" done=");
+    uart_put_u64(done);
+    uart_puts(" total=");
+    uart_put_u64(total);
+    uart_puts("\n");
+}
+
 uint64_t wp1_trap_handler(uint64_t mcause, uint64_t mepc, uint64_t mtval, uint64_t hartid) {
     (void)mtval; (void)hartid;
     uart_puts("RPC_TRAP mcause=");
@@ -514,6 +525,7 @@ int main(void) {
     hw_hash.user_ctx = NULL;
     hw_hash.hash_one_shot = k210_sha256_one_shot;
     hw_hash.hash_chunks = k210_sha256_chunks;
+    shrincs_set_progress_callback(rpc_progress_cb, NULL);
 
     resp->magic = RPC_RESP_MAGIC;
     resp->status = -1;
@@ -549,17 +561,21 @@ int main(void) {
             uint8_t *cache_out = out + 361;         /* optional 8176B BXMSS-8 nodes */
 
             memset(&g_bxmss8_cache, 0, sizeof(g_bxmss8_cache));
+            rpc_progress_cb(NULL, "SL_XMSS", 0, 512);
             status = shrincs_keygen(
                 &hw_hash, seed, shape, depth, sk_out, pk_out,
                 (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u) ? &g_bxmss8_cache : NULL
             );
             if (status == 0) {
+                rpc_progress_cb(NULL, "P521_KEYGEN", 0, 1);
                 status = p521_keygen_from_seed(seed, p521_priv, p521_pub);
+                rpc_progress_cb(NULL, "P521_KEYGEN", 1, 1);
             }
             if (status == 0) {
                 k210_sha256_one_shot(NULL, pk_out, 48, fp_out);
                 /* Initialize Store-then-Sign state counter = 0 on SPI3 W25Q128 flash */
                 flash_state_commit(pk_out, 0);
+                rpc_progress_cb(NULL, "FLASH_INIT", 1, 1);
                 if (g_bxmss8_cache.valid) {
                     memcpy(cache_out, g_bxmss8_cache.nodes, sizeof(g_bxmss8_cache.nodes));
                     resp->out_len = 361u + (uint32_t)sizeof(g_bxmss8_cache.nodes);
@@ -624,22 +640,28 @@ int main(void) {
                 } else {
                     persisted_ctr = effective_ctr + 1ull;
                     flash_state_commit(pk, persisted_ctr);
+                    rpc_progress_cb(NULL, "FLASH_COMMIT", 1, 1);
                 }
             }
 
             /* Reserve 4 bytes at out[0..3] for shrincs_sig_len */
+            rpc_progress_cb(NULL, use_ctr ? "WOTS_C" : "FORS", 0, use_ctr ? 1u : 10u);
             status = shrincs_sign(
                 &hw_hash, msg_ptr, msg_len, ctx_ptr, ctx_len,
                 sk, use_ctr, effective_ctr, opt_rand, cache_arg,
                 out + 4, SHRINCS_SL_SIG_BYTES, &sig_len
             );
             if (status == 0) {
+                if (use_ctr) {
+                    rpc_progress_cb(NULL, "WOTS_C", 1, 1);
+                }
                 /* Mandatory local self-verify inside K210 before exporting */
                 int sv = shrincs_verify(&hw_hash, msg_ptr, msg_len, out + 4, sig_len, ctx_ptr, ctx_len, pk);
                 if (sv != 1) {
                     status = -10;
                     shrincs_memzero(out, 4 + sig_len);
                 } else {
+                    rpc_progress_cb(NULL, "SELF_VERIFY", 1, 1);
                     store_le32(out, (uint32_t)sig_len);
                     resp->out_len = (uint32_t)(4u + sig_len);
                     resp->aux0 = (out[4] != SHRINCS_FXMSS_HEIGHT) ? 1u : 0u; /* was_stateful */
@@ -649,6 +671,7 @@ int main(void) {
 
                     if (op == OP_SIGN_HYBRID_P521) {
                         uint8_t *p521_sig_out = out + 4 + sig_len;
+                        rpc_progress_cb(NULL, "P521_SIGN", 0, 1);
                         status = p521_sign(p521_priv, msg_ptr, msg_len, p521_sig_out);
                         if (status == 0) {
                             int psv = p521_verify(p521_pub, msg_ptr, msg_len, p521_sig_out);
@@ -657,6 +680,7 @@ int main(void) {
                                 shrincs_memzero(out, 4 + sig_len + P521_SIG_BYTES);
                                 resp->out_len = 0;
                             } else {
+                                rpc_progress_cb(NULL, "P521_SIGN", 1, 1);
                                 resp->out_len = (uint32_t)(4u + sig_len + P521_SIG_BYTES);
                             }
                         }
@@ -674,7 +698,9 @@ int main(void) {
             const uint8_t *ctx_ptr = in + 60;
             const uint8_t *msg_ptr = ctx_ptr + ctx_len;
             const uint8_t *sig_ptr = msg_ptr + msg_len;
+            rpc_progress_cb(NULL, "VERIFY_SHRINCS", 0, 1);
             int v = shrincs_verify(&hw_hash, msg_ptr, msg_len, sig_ptr, sig_len, ctx_ptr, ctx_len, pk);
+            rpc_progress_cb(NULL, "VERIFY_SHRINCS", 1, 1);
             status = (v < 0) ? v : 0;
             resp->aux0 = (v == 1) ? 1u : 0u;
         }
@@ -690,8 +716,12 @@ int main(void) {
             const uint8_t *ctx_ptr = in + 325;
             const uint8_t *msg_ptr = ctx_ptr + ctx_len;
             const uint8_t *sig_ptr = msg_ptr + msg_len;
+            rpc_progress_cb(NULL, "VERIFY_SHRINCS", 0, 1);
             int v1 = shrincs_verify(&hw_hash, msg_ptr, msg_len, sig_ptr, sig_len, ctx_ptr, ctx_len, pk);
+            rpc_progress_cb(NULL, "VERIFY_SHRINCS", 1, 1);
+            rpc_progress_cb(NULL, "VERIFY_P521", 0, 1);
             int v2 = p521_verify(p521_pub, msg_ptr, msg_len, p521_sig);
+            rpc_progress_cb(NULL, "VERIFY_P521", 1, 1);
             status = (v1 < 0 || v2 < 0) ? -1 : 0;
             resp->aux1 = (v1 == 1) ? 1u : 0u;
             resp->aux2 = (v2 == 1) ? 1u : 0u;
@@ -710,11 +740,13 @@ int main(void) {
             const uint8_t *pt = salt + salt_len;
             size_t payload_len = 0;
             /* Output: fp[32] || kef_payload[12 + pt_len + 4] */
+            rpc_progress_cb(NULL, "KEF_PBKDF2_AES", 0, 1);
             status = kef_v20_encrypt_raw(
                 &hw_hash, k210_aes256_gcm_hw, NULL,
                 pw, pw_len, salt, salt_len, iters, iv,
                 pt, pt_len, out + 32, 4096, &payload_len
             );
+            rpc_progress_cb(NULL, "KEF_PBKDF2_AES", 1, 1);
             if (status == 0) {
                 k210_sha256_one_shot(NULL, pt, pt_len, out);
                 resp->out_len = (uint32_t)(32u + payload_len);
@@ -732,11 +764,13 @@ int main(void) {
             const uint8_t *pl = salt + salt_len;
             size_t pt_len = 0;
             /* Output: fp[32] || plaintext[pt_len] */
+            rpc_progress_cb(NULL, "KEF_PBKDF2_AES", 0, 1);
             status = kef_v20_decrypt_raw(
                 &hw_hash, k210_aes256_gcm_hw, NULL,
                 pw, pw_len, salt, salt_len, iters,
                 pl, pl_len, out + 32, 4096, &pt_len
             );
+            rpc_progress_cb(NULL, "KEF_PBKDF2_AES", 1, 1);
             if (status == 0) {
                 k210_sha256_one_shot(NULL, out + 32, pt_len, out);
                 resp->out_len = (uint32_t)(32u + pt_len);
@@ -752,6 +786,7 @@ int main(void) {
             const uint8_t *info = ikm + ikm_len;
             const uint8_t *salt = info + info_len;
             /* Output: seed[48] || seed_fp[32] */
+            rpc_progress_cb(NULL, "HKDF", 0, 1);
             status = shrincs_hkdf_sha256(
                 &hw_hash,
                 (salt_len > 0) ? salt : NULL, salt_len,
@@ -759,6 +794,7 @@ int main(void) {
                 (info_len > 0) ? info : NULL, info_len,
                 out, 48
             );
+            rpc_progress_cb(NULL, "HKDF", 1, 1);
             if (status == 0) {
                 k210_sha256_one_shot(NULL, out, 48, out + 48);
                 resp->out_len = 80u;

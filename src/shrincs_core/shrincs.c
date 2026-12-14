@@ -2,6 +2,20 @@
 
 #include <string.h>
 
+static shrincs_progress_fn g_progress_cb = NULL;
+static void *g_progress_ctx = NULL;
+
+void shrincs_set_progress_callback(shrincs_progress_fn fn, void *user_ctx) {
+    g_progress_cb = fn;
+    g_progress_ctx = user_ctx;
+}
+
+static inline void emit_progress(const char *stage, uint32_t done, uint32_t total) {
+    if (g_progress_cb != NULL) {
+        g_progress_cb(g_progress_ctx, stage, done, total);
+    }
+}
+
 /* ADRS type flags matching impl/shrincs.py (37fd6d8a...) */
 #define ADRS_SL_WOTS_TW_HASH 0u
 #define ADRS_SL_WOTS_TW_PK   1u
@@ -617,6 +631,9 @@ static int xmss_treehash_and_auth(
         memcpy(stack[sp], node, 16);
         heights[sp] = cur_h;
         sp++;
+        if (!capture_auth && (((leaf + 1u) & 63u) == 0u)) {
+            emit_progress("SL_XMSS", leaf + 1u, 1u << SHRINCS_SPHX_XMSS_HEIGHT);
+        }
     }
 
     memcpy(root_out, stack[0], 16);
@@ -687,6 +704,7 @@ static int hypertree_sign(
         memcpy(cur_msg, next_root, 16);
         leaf_index = (uint32_t)(tree_index & ((1u << SHRINCS_SPHX_XMSS_HEIGHT) - 1u));
         tree_index >>= SHRINCS_SPHX_XMSS_HEIGHT;
+        emit_progress("HYPERTREE", j + 1u, SHRINCS_SPHX_LAYERS);
     }
     return SHRINCS_OK;
 }
@@ -795,6 +813,7 @@ static int fors_sign_and_pk(
             sp++;
         }
         memcpy(roots + t * 16u, stack[0], 16);
+        emit_progress("FORS", t + 1u, SHRINCS_SPHX_FORS_COUNT);
     }
 
     shrincs_address_pack(adrs, layer, tree_addr, ADRS_SL_FORS_ROOTS, kp_idx, 0, 0);
@@ -915,6 +934,9 @@ static int fxmss_balanced_node_and_cache(
         memcpy(stack[sp], node, 16);
         heights[sp] = cur_h;
         sp++;
+        if (target_height == SHRINCS_FXMSS_HEIGHT && num_leaves >= 32u && (((i + 1u) & 31u) == 0u)) {
+            emit_progress("SF_BXMSS8", (uint32_t)(i + 1u), (uint32_t)num_leaves);
+        }
     }
 
     memcpy(out, stack[0], 16);

@@ -7,12 +7,15 @@ import sys
 import time
 
 from .device_bridge import (
+    BACKEND_LOGGER,
     K210EmulatorBridge,
     NativeCBridge,
     POC_FXMSS_DEPTH,
     POC_FXMSS_MAX_LEAVES,
     POC_FXMSS_SHAPE_BALANCED,
+    configure_backend_logging,
 )
+from .entropy import capture_camera_frame_bytes, evaluate_frame_entropy
 from .export import (
     MODE_HYBRID_P521_STATEFUL,
     MODE_HYBRID_P521_STATELESS,
@@ -85,6 +88,12 @@ def build_parser():
         default="emulator",
         choices=("emulator", "native_c"),
         help="Crypto execution backend: emulator (K210 RV64 Renode, default) or native_c (host C)",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING"),
+        help="Backend terminal logging verbosity (default: INFO)",
     )
     return parser
 
@@ -188,26 +197,47 @@ class SimulatorApp:
         self.ctx.display.draw_centered_text(text)
         return self.ctx.input.wait_for_button()
 
+    def _make_progress_cb(self, title: str):
+        def _cb(percent: int, stage: str, detail: str):
+            if hasattr(self.ctx.display, "draw_progress"):
+                self.ctx.display.draw_progress(title, stage, percent, detail)
+            else:
+                self.ctx.display.draw_centered_text(f"{title}\n{stage} ({percent}%)\n{detail}")
+
+        return _cb
+
     # ==================== Key Creation / Load / Backup ====================
 
     def create_key(self):
-        """Multi-frame camera entropy (Krux protocol) -> K210 HKDF + BXMSS-8 keygen."""
-        self.ctx.display.draw_centered_text(
-            "Create SHRINCS Key\nCapturing 2 camera frames\n(Krux CameraEntropy)\n"
-            f"Running on {self.bridge.backend_name}..."
-        )
-        # Two independent 256-bit frame digests (> 384 bits raw entropy)
-        frames = [
-            hashlib.sha256(secrets.token_bytes(64)).digest(),
-            hashlib.sha256(secrets.token_bytes(64)).digest(),
-        ]
-        seed_res = self.bridge.derive_seed_hkdf(frames)
+        """Multi-frame camera entropy (Krux CameraEntropy) -> K210 HKDF + BXMSS-8 keygen."""
+        frame_digests = []
+        camera = getattr(self.ctx, "camera", None)
+        for idx in (1, 2):
+            self._make_progress_cb("Camera Entropy")(
+                (idx - 1) * 50, f"FRAME {idx}/2", "Measuring Shannon + stdev"
+            )
+            raw_frame, source = capture_camera_frame_bytes(camera)
+            meas = evaluate_frame_entropy(raw_frame, source=source)
+            BACKEND_LOGGER.info(
+                "Entropy frame %d/2 [%s]: shannon=%.2f bits/px (%d bits) stdev=%d (%s) sha256=%s",
+                idx,
+                meas.source,
+                meas.shannon_bits_per_px,
+                meas.total_bits,
+                meas.stdev_index,
+                meas.level,
+                meas.digest.hex()[:16],
+            )
+            frame_digests.append(meas.digest)
 
-        self.ctx.display.draw_centered_text(
-            "K210 RV64 Keygen\nBXMSS depth=8 (256 leaves)\n+ P-521 hybrid key\nPlease wait..."
+        seed_res = self.bridge.derive_seed_hkdf(
+            frame_digests, progress_cb=self._make_progress_cb("K210 HKDF Seed")
         )
         kg = self.bridge.keygen(
-            seed_res.seed, POC_FXMSS_SHAPE_BALANCED, POC_FXMSS_DEPTH
+            seed_res.seed,
+            POC_FXMSS_SHAPE_BALANCED,
+            POC_FXMSS_DEPTH,
+            progress_cb=self._make_progress_cb("K210 Keygen (HW SHA)"),
         )
 
         self.key_seckey = kg.seckey
@@ -243,7 +273,12 @@ class SimulatorApp:
         raw_blob = self.key_seckey + self.key_p521_priv  # 82 + 66 = 148 bytes
         iv = secrets.token_bytes(12)
         enc = self.bridge.kef_encrypt(
-            raw_blob, DEFAULT_KEF_PIN, DEFAULT_KEF_SALT, iv, iterations=DEFAULT_KEF_ITERS
+            raw_blob,
+            DEFAULT_KEF_PIN,
+            DEFAULT_KEF_SALT,
+            iv,
+            iterations=DEFAULT_KEF_ITERS,
+            progress_cb=self._make_progress_cb("K210 KEF Backup"),
         )
         self.sd_dir.mkdir(parents=True, exist_ok=True)
         self.kef_path.write_bytes(enc.data)
@@ -274,6 +309,7 @@ class SimulatorApp:
             DEFAULT_KEF_PIN,
             DEFAULT_KEF_SALT,
             iterations=DEFAULT_KEF_ITERS,
+            progress_cb=self._make_progress_cb("K210 KEF Restore"),
         )
         raw = dec.data
         if len(raw) != 148:
@@ -379,11 +415,7 @@ class SimulatorApp:
             return 0
 
         use_sf = self.stateful_allowed and (self.leaf_counter < POC_FXMSS_MAX_LEAVES)
-        self.ctx.display.draw_centered_text(
-            f"Signing on {self.bridge.backend_name}\n"
-            f"Mode: {'STATEFUL (Store-then-Sign)' if use_sf else 'STATELESS (5777B)'}\n"
-            "Please wait..."
-        )
+        sign_title = "K210 Sign (SF)" if use_sf else "K210 Sign (SL)"
         if self._sign_hybrid:
             res = self.bridge.sign_hybrid_p521(
                 self.key_seckey,
@@ -395,6 +427,7 @@ class SimulatorApp:
                 use_flash_store_then_sign=use_sf,
                 state_ctr=self.leaf_counter,
                 bxmss8_cache=self.key_bxmss8_cache,
+                progress_cb=self._make_progress_cb(f"{sign_title}+P521"),
             )
             env_mode = (
                 MODE_HYBRID_P521_STATEFUL if res.was_stateful else MODE_HYBRID_P521_STATELESS
@@ -409,6 +442,7 @@ class SimulatorApp:
                 use_flash_store_then_sign=use_sf,
                 state_ctr=self.leaf_counter,
                 bxmss8_cache=self.key_bxmss8_cache,
+                progress_cb=self._make_progress_cb(sign_title),
             )
             env_mode = (
                 MODE_SHRINCS_STATEFUL if res.was_stateful else MODE_SHRINCS_STATELESS
@@ -500,11 +534,16 @@ class SimulatorApp:
                 env.shrincs_sig,
                 env.p521_sig,
                 ctx=env.ctx,
+                progress_cb=self._make_progress_cb("K210 Verify+P521"),
             )
             detail = f"SHRINCS={vres.shrincs_valid} P521={vres.p521_valid}"
         else:
             vres = self.bridge.verify_shrincs(
-                env.pubkey, message, env.shrincs_sig, ctx=env.ctx
+                env.pubkey,
+                message,
+                env.shrincs_sig,
+                ctx=env.ctx,
+                progress_cb=self._make_progress_cb("K210 Verify"),
             )
             detail = f"SHRINCS={vres.shrincs_valid}"
 
@@ -554,11 +593,14 @@ class SimulatorApp:
         self.ctx.display.draw_menu(title, labels, selected)
 
 
-def run(device, sequence="", backend="emulator"):
+def run(device, sequence="", backend="emulator", log_level="INFO"):
     import pygame as pg
     from kruxsim import events, devices
 
     import runtime
+
+    configure_backend_logging(log_level)
+    BACKEND_LOGGER.info("Simulator starting: device=%s backend=%s log_level=%s", device, backend, log_level)
 
     krux_root = Path(
         os.environ.get("KRUX_ROOT", Path(__file__).resolve().parents[3] / "krux")
@@ -647,7 +689,12 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     from kruxsim import devices
 
-    run(resolve_device(devices, args.device), args.sequence, backend=args.backend)
+    run(
+        resolve_device(devices, args.device),
+        args.sequence,
+        backend=args.backend,
+        log_level=args.log_level,
+    )
     return 0
 
 

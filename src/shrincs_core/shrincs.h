@@ -66,6 +66,16 @@ typedef struct {
     uint8_t nodes[SHRINCS_BXMSS8_CACHE_NODES][16]; /* 1-indexed heap layout stored at [idx-1] */
 } shrincs_bxmss8_cache_t;
 
+/* Optional progress reporting hook for long-running K210/host operations. */
+typedef void (*shrincs_progress_fn)(
+    void *user_ctx,
+    const char *stage,
+    uint32_t done,
+    uint32_t total
+);
+
+void shrincs_set_progress_callback(shrincs_progress_fn fn, void *user_ctx);
+
 int shrincs_keygen(
     const shrincs_hash_backend_t *backend,
     const uint8_t seed[SHRINCS_SEED_BYTES],
