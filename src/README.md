@@ -1,6 +1,13 @@
 # Device source scaffold
 
-No device code is implemented yet. Do not treat this directory as buildable firmware.
+Device firmware is not implemented and this directory is not buildable firmware. Host-side scaffolding exists; the planned device layout below is not present.
+
+## What exists
+
+- `src/shrincs_poc/` — Python package with the standalone SHRINCS UI, pages, simulator, mock hardware, UI tree and QR decoder. It runs on the host under the simulator launcher and has no device build.
+- `src/shrincs_core/` — native C primitives in `primitives.c` and `primitives.h`, implementing `shrincs_f` and `shrincs_address_pack`. `tests/test_native_core.py` compiles and exercises them.
+
+## Planned layout (not present)
 
 Proposed minimal modules after plan and source-pin review:
 

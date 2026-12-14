@@ -1,4 +1,5 @@
 import hashlib
+import importlib.util
 import subprocess
 import sys
 import tempfile
@@ -7,9 +8,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "tools/verify_shrincs.py"
+APPROVED_REFERENCE_SHA256 = (
+    "b633a58f63d1799f6494209c64a6dea17445df847543540f632dffcf97d7d3dc"
+)
 
 
 class VerifyCliTests(unittest.TestCase):
+    def load_cli_module(self):
+        spec = importlib.util.spec_from_file_location("verify_shrincs_under_test", CLI)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     def run_cli(
         self,
         reference_source,
@@ -114,6 +124,55 @@ class VerifyCliTests(unittest.TestCase):
         result = self.run_cli(reference, signature=b"\xff" + bytes(5775))
         self.assertEqual(result.returncode, 2)
         self.assertIn("exactly 5777 bytes", result.stderr)
+
+    def test_indicator_254_signature_length_is_still_validated(self):
+        reference = "def shrincs_verify(message, signature, ctx, public_key):\n    return True\n"
+        result = self.run_cli(reference, signature=b"\xfe" + bytes(547))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_cli(reference, signature=b"\xfe" + bytes(546))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("does not match its indicator byte", result.stderr)
+
+    def test_default_reference_hash_is_the_approved_baseline(self):
+        module = self.load_cli_module()
+        self.assertEqual(module.DEFAULT_REFERENCE_SHA256, APPROVED_REFERENCE_SHA256)
+        self.assertEqual(len(bytes.fromhex(module.DEFAULT_REFERENCE_SHA256)), 32)
+
+    def test_default_reference_hash_is_used_when_flag_omitted(self):
+        source = "def shrincs_verify(message, signature, ctx, public_key):\n    return True\n"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp = Path(temp_dir)
+            reference = temp / "shrincs.py"
+            message = temp / "message"
+            signature = temp / "signature"
+            reference.write_text(source, encoding="utf-8")
+            message.write_bytes(b"hello")
+            signature.write_bytes(b"\xff" + bytes(5776))
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "--message",
+                    str(message),
+                    "--context-hex",
+                    "63",
+                    "--public-key-hex",
+                    "11" * 48,
+                    "--signature",
+                    str(signature),
+                    "--reference",
+                    str(reference),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("SHA-256 mismatch", result.stderr)
+            self.assertIn(
+                "expected " + APPROVED_REFERENCE_SHA256,
+                result.stderr,
+            )
 
 
 if __name__ == "__main__":

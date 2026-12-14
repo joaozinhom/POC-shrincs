@@ -72,7 +72,11 @@ A live re-fetch in this session returned different files:
 - `impl/shrincs.py`: `37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020`, 74,789 bytes.
 - `docs/state.md`: `bc3e2da0e97c83e34f27ecd639478bf215a1a7f698034f62cd8d0a90e1eeb641`, 13,297 bytes.
 
-Therefore the upstream source pin has drifted. Do not implement from the new files or claim byte parity until all changed algorithm/state sections are reviewed and a new source pin is explicitly selected. The CLI defaults to the plan's old `impl/shrincs.py` hash and refuses a mismatch. It can accept an alternate expected hash for adapter testing, but that is not approval of the changed reference.
+That re-fetch corresponds to the local checkout at `/Users/joaorosa/shrincs-bip`, whose `impl/shrincs.py` is `37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020` (74,789 bytes). That checkout is NOT the baseline.
+
+Approved baseline decision: the implementation baseline is upstream commit `f6ec72bce4835a4b881a759c464c34c1aeb6d7a8`, with `impl/shrincs.py` SHA-256 `b633a58f63d1799f6494209c64a6dea17445df847543540f632dffcf97d7d3dc` and 71,077 bytes. This supersedes the pasted revision-2 `impl/shrincs.py` hash for the reference module; the other two files keep their 2026-12-10 hashes until separately approved. No vendored copy of the baseline exists in this repository yet (`vendor/` is absent).
+
+Do not implement from the changed files or claim byte parity until all changed algorithm/state sections are reviewed and a new source pin is explicitly selected. The CLI defaults to the approved baseline hash `b633a58f...` and refuses a mismatch. It can accept an alternate expected hash for adapter testing, but that is not approval of the changed reference.
 
 ## 5. Architecture scaffold
 
@@ -125,6 +129,8 @@ WP6: static encrypted key backup, with no mutable state and restore-to-stateless
 
 ## 8. Verification and non-goals
 
-Current tests verify only the CLI adapter plumbing. They do not prove SHRINCS correctness, security, K210 execution, entropy quality, KEF interoperability, rollback resistance, power-loss behavior, or physical controls. No signing vectors are generated in this scaffold.
+Three test files exist in `tests/`. `tests/test_verify_cli.py` covers the host verifier CLI: valid and invalid signatures, exact input bytes, public-key rejection before the reference call, source-hash mismatch fail-closed, stateless and indicator-254 signature length validation, and the default hash matching the approved baseline. `tests/test_simulator_ui.py` covers the Python UI and simulator: the SHRINCS-only menu trees, sign and verify message flows, device names mapped to real Krux constants, unknown devices raising instead of falling back, `pc` accepted by both launchers, message source selection, disabled items not invoked, touch and button input mapping, touch coordinates on the centered portrait LCD, sequence action parsing, OpenCV QR decoding without native ZBar, and pygame keydown flag updates. `tests/test_native_core.py` covers the native C core by compiling `src/shrincs_core/primitives.c` and calling it through ctypes: `shrincs_f` output and its SHA-256 input format, repeated calls after an intermediate clear, error return without writing output on hash failure or bad address, and `shrincs_address_pack` big-endian fields plus rejection of an unknown type.
+
+These tests do not prove SHRINCS correctness, security, K210 execution, entropy quality, KEF interoperability, rollback resistance, power-loss behavior, or physical controls. No signing vectors are generated in this scaffold.
 
 Before implementation, re-fetch and pin normative sources; write tests first; run focused tests with the existing `.venv` and `--no-sync`; preserve delayed imports and explicit hash-backend choice; avoid installs and all git commands. No flash, erase, boot, device KAT, or firmware build without explicit approval for that exact action. Never claim the draft scheme or this POC is production-ready.

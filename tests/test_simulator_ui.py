@@ -1,9 +1,37 @@
+import importlib.util
+import types
 import unittest
 import tomllib
 from pathlib import Path
 from unittest import mock
 
 from shrincs_poc.ui_tree import HOME_LABELS, LOGIN_LABELS, MESSAGE_SOURCE_LABELS, SIGN_LABELS
+
+KRUX_DEVICE_CONSTANTS = {
+    "AMIGO": "maixpy_amigo",
+    "M5STICKV": "maixpy_m5stickv",
+    "PC": "maixpy_pc",
+    "DOCK": "maixpy_dock",
+    "YAHBOOM": "maixpy_yahboom",
+    "CUBE": "maixpy_cube",
+    "WONDER_MV": "maixpy_wonder_mv",
+    "WONDER_K": "maixpy_wonder_k",
+    "TZT": "maixpy_tzt",
+    "EMBEDFIRE": "maixpy_embed_fire",
+}
+
+EXPECTED_DEVICE_CONSTANTS = {
+    "amigo": "AMIGO",
+    "m5stickv": "M5STICKV",
+    "pc": "PC",
+    "dock": "DOCK",
+    "yahboom": "YAHBOOM",
+    "cube": "CUBE",
+    "wonder-mv": "WONDER_MV",
+    "wonder-k": "WONDER_K",
+    "tzt": "TZT",
+    "embed-fire": "EMBEDFIRE",
+}
 
 
 class SimulatorUiTests(unittest.TestCase):
@@ -32,8 +60,68 @@ class SimulatorUiTests(unittest.TestCase):
             ),
         )
 
-    def test_sign_menu_uses_krux_message_submenu(self):
-        self.assertEqual(SIGN_LABELS, ("PSBT", "Message", "Back"))
+    def test_sign_menu_is_message_then_back(self):
+        self.assertEqual(SIGN_LABELS, ("Message", "Back"))
+
+    def test_sign_menu_message_and_back_still_work(self):
+        from shrincs_poc.pages import Sign
+
+        def page_with(actions):
+            app = mock.Mock()
+            app.running = True
+            app.show_message_source.return_value = 0
+            app.show_home.return_value = 0
+            page = Sign(mock.Mock(), app)
+            page.ctx.input.next_action.side_effect = actions
+            return page, app
+
+        page, app = page_with(["select"])
+        self.assertEqual(page.run(), 0)
+        app.show_message_source.assert_called_once()
+        app.show_home.assert_not_called()
+
+        page, app = page_with(["back"])
+        self.assertEqual(page.run(), 1)
+        app.show_message_source.assert_not_called()
+        app.show_home.assert_not_called()
+
+    def test_every_cli_device_name_maps_to_a_real_krux_constant(self):
+        from shrincs_poc.simulator import (
+            DEVICE_CHOICES,
+            DEVICE_CONSTANTS,
+            resolve_device,
+        )
+
+        devices = types.SimpleNamespace(**KRUX_DEVICE_CONSTANTS)
+        self.assertEqual(set(DEVICE_CHOICES), set(EXPECTED_DEVICE_CONSTANTS))
+        self.assertEqual(DEVICE_CONSTANTS, EXPECTED_DEVICE_CONSTANTS)
+        for name in DEVICE_CHOICES:
+            self.assertEqual(
+                resolve_device(devices, name),
+                KRUX_DEVICE_CONSTANTS[EXPECTED_DEVICE_CONSTANTS[name]],
+            )
+
+    def test_unknown_device_raises_instead_of_falling_back_to_amigo(self):
+        from shrincs_poc.simulator import resolve_device
+
+        devices = types.SimpleNamespace(**KRUX_DEVICE_CONSTANTS)
+        with self.assertRaises(ValueError):
+            resolve_device(devices, "not-a-device")
+        with self.assertRaises(ValueError):
+            resolve_device(devices, "MAIXPY_AMIGO")
+
+    def test_pc_is_accepted_by_both_launchers(self):
+        from shrincs_poc.simulator import DEVICE_CHOICES, build_parser
+
+        launch_path = Path(__file__).resolve().parents[1] / "simulator" / "launch.py"
+        spec = importlib.util.spec_from_file_location("shrincs_launch", launch_path)
+        launch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launch)
+
+        for build in (build_parser, launch.build_parser):
+            parser = build()
+            for name in ("pc", *DEVICE_CHOICES):
+                self.assertEqual(parser.parse_args(["--device", name]).device, name)
 
     def test_message_menu_matches_krux_source_selection_flow(self):
         self.assertEqual(

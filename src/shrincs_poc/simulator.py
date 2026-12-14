@@ -7,6 +7,51 @@ from pathlib import Path
 from .hardware import MockContext
 from .pages import Home, Login, MENU_CONTINUE
 
+DEVICE_CHOICES = (
+    "amigo",
+    "m5stickv",
+    "pc",
+    "dock",
+    "yahboom",
+    "cube",
+    "wonder-mv",
+    "wonder-k",
+    "tzt",
+    "embed-fire",
+)
+
+DEVICE_CONSTANTS = {
+    "amigo": "AMIGO",
+    "m5stickv": "M5STICKV",
+    "pc": "PC",
+    "dock": "DOCK",
+    "yahboom": "YAHBOOM",
+    "cube": "CUBE",
+    "wonder-mv": "WONDER_MV",
+    "wonder-k": "WONDER_K",
+    "tzt": "TZT",
+    "embed-fire": "EMBEDFIRE",
+}
+
+
+def resolve_device(devices, name):
+    try:
+        constant = DEVICE_CONSTANTS[name]
+    except KeyError:
+        raise ValueError(f"Unknown device: {name}") from None
+    return getattr(devices, constant)
+
+
+def build_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Run the standalone SHRINCS POC simulator"
+    )
+    parser.add_argument("--device", default="amigo", choices=DEVICE_CHOICES)
+    parser.add_argument("--sequence", default="")
+    return parser
+
 
 class SimulatorApp:
     def __init__(self, device):
@@ -202,20 +247,10 @@ def run(device, sequence=""):
 
 
 def main(argv=None):
-    import argparse
-
+    args = build_parser().parse_args(argv)
     from kruxsim import devices
 
-    parser = argparse.ArgumentParser(description="Run the standalone SHRINCS POC simulator")
-    parser.add_argument(
-        "--device",
-        default="amigo",
-        choices=["amigo", "m5stickv", "dock", "yahboom", "cube", "wonder-mv", "wonder-k", "tzt", "embed-fire"],
-    )
-    parser.add_argument("--sequence", default="")
-    args = parser.parse_args(argv)
-    device_key = "maixpy_" + args.device.replace("-", "_")
-    run(getattr(devices, device_key.upper(), devices.AMIGO), args.sequence)
+    run(resolve_device(devices, args.device), args.sequence)
     return 0
 
 

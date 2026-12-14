@@ -10,7 +10,7 @@ from pathlib import Path
 from types import ModuleType
 
 DEFAULT_REFERENCE = Path(__file__).resolve().parents[1] / "vendor/shrincs-bip/impl/shrincs.py"
-DEFAULT_REFERENCE_SHA256 = "ce8ea39991575854040e42bbacbe58585d92c81ae10fcb76cbf7839db29bb900"
+DEFAULT_REFERENCE_SHA256 = "b633a58f63d1799f6494209c64a6dea17445df847543540f632dffcf97d7d3dc"
 MAX_MESSAGE_BYTES = 1 << 20
 MAX_CONTEXT_BYTES = 255
 MAX_SIGNATURE_BYTES = 5777
@@ -72,8 +72,6 @@ def validate_signature_length(signature):
         if len(signature) != 5777:
             raise VerificationInputError("stateless signature must be exactly 5777 bytes")
         return
-    if indicator > 254:
-        raise VerificationInputError("invalid SHRINCS signature indicator")
 
     leaf_depth = 255 - indicator
     index_size = (min(leaf_depth, 64) + 7) // 8

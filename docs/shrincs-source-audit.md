@@ -53,7 +53,7 @@ Krux/MaixPy has MicroPython native C modules (e.g. `secp256k1-embedded/mpy/libse
 
 ## Paper-specific warning
 
-The local analysis draft is not normative and itself says unaudited/not for deployment. The benchmark reports stateful timings by tree profile, and the paper's BXMSS-20 timing depends on keeping about 32 MiB of nodes in memory, a separate profile from 256-leaf UXMSS/BXMSS-8. Treat all timings as source-reported examples only, not K210 measurements. Current POC has no key generator, secret seed entropy design, durable rollback-resistant state, SHRINCS code, P-521 code, or Bitcoin consensus integration.
+The local analysis draft is not normative and itself says unaudited/not for deployment. The benchmark reports stateful timings by tree profile, and the paper's BXMSS-20 timing depends on keeping about 32 MiB of nodes in memory, a separate profile from 256-leaf UXMSS/BXMSS-8. Treat all timings as source-reported examples only, not K210 measurements. Current POC has no key generator, secret seed entropy design, durable rollback-resistant state, P-521 code, or Bitcoin consensus integration. It does contain `src/shrincs_core/primitives.c` (the `shrincs_f` and `shrincs_address_pack` primitives) and the host Python POC `src/shrincs_poc/`; neither provides key generation, entropy design, state management or device signing.
 
 ## Proposed next gate
 

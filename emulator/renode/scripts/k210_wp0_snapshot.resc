@@ -1,0 +1,24 @@
+using sysbus
+
+mach create
+machine LoadPlatformDescription @platforms/cpus/kendryte_k210.repl
+sysbus LoadELF @emulator/tests/build/k210_wp0.elf
+showAnalyzer uart RawStdoutAnalyzer
+emulation RunFor "0.5s"
+Save @emulator/tests/out/wp0_snapshot.save
+log "SNAP_SAVED"
+Load @emulator/tests/out/wp0_snapshot.save
+showAnalyzer uart RawStdoutAnalyzer
+emulation RunFor "0.2s"
+log "RESTORE_1"
+emulation RunFor "3s"
+log "PHASE_A_END"
+pause
+Load @emulator/tests/out/wp0_snapshot.save
+showAnalyzer uart RawStdoutAnalyzer
+emulation RunFor "0.2s"
+log "RESTORE_2"
+emulation RunFor "3s"
+log "PHASE_B_END"
+pause
+quit

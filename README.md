@@ -61,7 +61,18 @@ python3 tools/verify_shrincs.py \
   --signature signature.bin
 ```
 
-The default expected reference SHA-256 is the plan's pinned `ce8ea399...` value. The CLI exits 0 for a valid signature, 1 for an invalid signature, and 2 for input/source errors. See `python3 tools/verify_shrincs.py --help`.
+The default expected reference SHA-256 is the approved baseline `b633a58f...` (upstream commit `f6ec72bc`, `impl/shrincs.py` at 71,077 bytes). The local checkout at `/Users/joaorosa/shrincs-bip` has hash `37fd6d8a...` (74,789 bytes), which is not the baseline. No vendored copy of the baseline exists in this repository yet (`vendor/` is absent). The CLI exits 0 for a valid signature, 1 for an invalid signature, and 2 for input/source errors. See `python3 tools/verify_shrincs.py --help`.
+
+## Layout
+
+Key paths in this repository:
+
+- `emulator/` — Renode K210 work, including `emulator/docs/gap-matrix.md`, `emulator/docs/sources-pin.md`, `emulator/renode/scripts/` and the WP0 bare-metal tests under `emulator/tests/`.
+- `src/shrincs_core/` — native C primitives `primitives.c` and `primitives.h`.
+- `src/shrincs_poc/` — Python UI and simulator package.
+- `docs/k210-emulator-plan.md` — the Portuguese emulator plan.
+- `docs/shrincs-source-audit.md` — the SHRINCS source audit.
+- `docs/implementation-plan.md` — the POC plan, source pins and test coverage.
 
 ## Review gates
 

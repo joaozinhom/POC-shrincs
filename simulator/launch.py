@@ -8,9 +8,13 @@ KRUX_SIMULATOR = None
 KRUX_SOURCE = None
 
 
-def main(argv=None):
-    import argparse
+def build_parser():
+    from shrincs_poc.simulator import build_parser as build_poc_parser
 
+    return build_poc_parser()
+
+
+def main(argv=None):
     global POC_ROOT, KRUX_ROOT, KRUX_SIMULATOR, KRUX_SOURCE
     POC_ROOT = Path(__file__).resolve().parents[1]
     KRUX_ROOT = Path(os.environ.get("KRUX_ROOT", POC_ROOT.parent / "krux")).resolve()
@@ -18,15 +22,6 @@ def main(argv=None):
     KRUX_SOURCE = KRUX_ROOT / "src"
     if not (KRUX_SIMULATOR / "kruxsim").is_dir() or not (KRUX_SOURCE / "krux").is_dir():
         raise SystemExit("Krux checkout not found. Set KRUX_ROOT to the Krux repository path.")
-
-    parser = argparse.ArgumentParser(description="Run the standalone SHRINCS POC simulator")
-    parser.add_argument(
-        "--device",
-        default="amigo",
-        choices=["pc", "amigo", "m5stickv", "dock", "yahboom", "cube", "wonder-mv", "wonder-k", "tzt", "embed-fire"],
-    )
-    parser.add_argument("--sequence", default="")
-    args = parser.parse_args(argv)
 
     os.chdir(KRUX_SIMULATOR)
     sys.path[:0] = [
@@ -36,10 +31,10 @@ def main(argv=None):
         str(POC_ROOT / "src"),
     ]
     from kruxsim import devices
-    from shrincs_poc.simulator import run
+    from shrincs_poc.simulator import resolve_device, run
 
-    device_key = "maixpy_" + args.device.replace("-", "_")
-    device = getattr(devices, device_key.upper(), devices.AMIGO)
+    args = build_parser().parse_args(argv)
+    device = resolve_device(devices, args.device)
     run(device, args.sequence)
     return 0
 

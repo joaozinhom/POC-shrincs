@@ -13,5 +13,5 @@ HOME_LABELS = (
     "Sign",
     "Shutdown",
 )
-SIGN_LABELS = ("PSBT", "Message", "Back")
+SIGN_LABELS = ("Message", "Back")
 MESSAGE_SOURCE_LABELS = ("Load from camera", "Load from SD card", "Back")

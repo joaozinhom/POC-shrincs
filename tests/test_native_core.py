@@ -33,31 +33,46 @@ def byte_buffer(data):
     return (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
 
 
-def test_f_matches_shrincs_sha256_input_format(native_core):
-    sha256_callback = ctypes.CFUNCTYPE(
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_uint8),
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_uint8),
-    )
+SHA256_CALLBACK = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint8),
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_uint8),
+)
 
-    def sha256(_context, data, data_len, output):
-        digest = hashlib.sha256(ctypes.string_at(data, data_len)).digest()
-        ctypes.memmove(output, digest, len(digest))
-        return 0
 
-    callback = sha256_callback(sha256)
-    f = native_core.shrincs_f
-    f.argtypes = [
-        sha256_callback,
+def shrincs_f(native_core, sha256):
+    function = native_core.shrincs_f
+    function.argtypes = [
+        SHA256_CALLBACK,
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.POINTER(ctypes.c_uint8),
         ctypes.POINTER(ctypes.c_uint8),
     ]
-    f.restype = ctypes.c_int
+    function.restype = ctypes.c_int
+    return function
+
+
+def sha256_callback(seen=None, fail=False):
+    def sha256(_context, data, data_len, output):
+        if seen is not None:
+            seen.append(ctypes.string_at(data, data_len))
+        if fail:
+            return 1
+        digest = hashlib.sha256(ctypes.string_at(data, data_len)).digest()
+        ctypes.memmove(output, digest, len(digest))
+        return 0
+
+    return SHA256_CALLBACK(sha256)
+
+
+def test_f_matches_shrincs_sha256_input_format(native_core):
+    seen = []
+    callback = sha256_callback(seen=seen)
+    f = shrincs_f(native_core, callback)
 
     pk_seed = bytes(range(16))
     address = bytes(range(9)) + bytes([0]) + bytes(range(10, 22))
@@ -76,6 +91,82 @@ def test_f_matches_shrincs_sha256_input_format(native_core):
     expected = hashlib.sha256(pk_seed + bytes(48) + address + message).digest()[:16]
     assert result == 0
     assert bytes(output) == expected
+    assert seen == [pk_seed + bytes(48) + address + message]
+
+
+def test_f_repeated_calls_after_intermediate_clear_still_match_expected_hash(native_core):
+    seen = []
+    callback = sha256_callback(seen=seen)
+    f = shrincs_f(native_core, callback)
+
+    cases = [
+        (
+            bytes(range(16)),
+            bytes(range(9)) + bytes([0]) + bytes(range(10, 22)),
+            bytes(range(240, 256)),
+        ),
+        (
+            bytes(reversed(range(16))),
+            bytes(range(9)) + bytes([3]) + bytes(range(10, 22)),
+            bytes(range(16)),
+        ),
+        (
+            bytes(range(16, 32)),
+            bytes(range(9)) + bytes([16]) + bytes(range(10, 22)),
+            b"0123456789abcdef",
+        ),
+    ]
+
+    for pk_seed, address, message in cases:
+        output = (ctypes.c_uint8 * 16)()
+        result = f(
+            callback,
+            None,
+            byte_buffer(pk_seed),
+            byte_buffer(address),
+            byte_buffer(message),
+            output,
+        )
+        expected = hashlib.sha256(pk_seed + bytes(48) + address + message).digest()[:16]
+        assert result == 0
+        assert bytes(output) == expected
+        assert seen[-1] == pk_seed + bytes(48) + address + message
+
+
+def test_f_returns_error_without_writing_output_on_hash_failure_or_bad_address(native_core):
+    callback = sha256_callback(fail=True)
+    f = shrincs_f(native_core, callback)
+    pk_seed = bytes(range(16))
+    address = bytes(range(9)) + bytes([0]) + bytes(range(10, 22))
+    message = bytes(range(16))
+    output = (ctypes.c_uint8 * 16)()
+    output[:] = b"\xaa" * 16
+
+    result = f(
+        callback,
+        None,
+        byte_buffer(pk_seed),
+        byte_buffer(address),
+        byte_buffer(message),
+        output,
+    )
+
+    assert result == -1
+    assert bytes(output) == b"\xaa" * 16
+
+    invalid_address = bytearray(address)
+    invalid_address[9] = 1
+    result = f(
+        callback,
+        None,
+        byte_buffer(pk_seed),
+        byte_buffer(bytes(invalid_address)),
+        byte_buffer(message),
+        output,
+    )
+
+    assert result == -1
+    assert bytes(output) == b"\xaa" * 16
 
 
 def test_address_pack_uses_big_endian_fields_and_rejects_unknown_type(native_core):
