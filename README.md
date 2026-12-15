@@ -59,6 +59,20 @@ Individual emulator suites are exposed as `emulator-wp0`, `emulator-wp1`, `emula
 
 The POC simulator launcher reuses Krux's `kruxsim` mocks and LCD/font mocks for the standalone menu UI. `pyproject.toml` declares the simulator dependencies (including `PyQRCode` and `pycryptodome`); QR decoding uses OpenCV lazily instead of native ZBar. Run `uv sync`, then `uv run --no-sync poe simulator-amigo`. See `simulator/README.md` for sequences and input behavior.
 
+### NixOS / Nix dev shell
+
+A `flake.nix` dev shell is provided for NixOS (`x86_64-linux`) and macOS (`aarch64-darwin`). On NixOS it bundles Python 3.12, `uv` (>= 0.13.6 from `nixpkgs-unstable`), pinned Renode 1.17.1, `riscv64-none-elf-` GCC + binutils, SDL2/X11/OpenGL runtime libraries for the Krux simulator, and Docker CLI, while pinning `UV_PYTHON` and `UV_PYTHON_DOWNLOADS=never` so `uv` uses the Nix-packaged interpreter.
+
+Ensure the sibling `../krux` checkout (with initialized submodules `vendor/embit` and `firmware/MaixPy`, or override `KRUX_ROOT`) is present before running `uv sync --frozen`, and optionally place `../shrincs-bip` (or export `SHRINCS_BIP_REF`) for the pinned `impl/shrincs.py` parity tests:
+
+```text
+nix develop
+uv sync --frozen
+uv run --no-sync poe test-simple
+uv run --no-sync poe emulator-all
+uv run --no-sync poe bench
+```
+
 ## Host verifier
 
 `tools/verify_shrincs.py` is a standard-library CLI adapter around a separately supplied, hash-pinned `shrincs.py` reference. It accepts exact message bytes from a file, context and public key as hex arguments, and a raw signature file. It validates bounds and source hash before importing the reference. The reference is not bundled yet because the upstream files differ from the hashes in the supplied revision-2 plan and must be re-reviewed first.

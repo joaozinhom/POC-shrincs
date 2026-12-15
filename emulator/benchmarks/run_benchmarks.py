@@ -19,8 +19,10 @@ import argparse
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -90,14 +92,33 @@ def _measure_k210(fn) -> tuple[Any, float]:
     return res, time.monotonic() - t0
 
 
+def _find_size_binary() -> str:
+    cross_prefix = os.environ.get("CROSS_PREFIX", "")
+    if cross_prefix:
+        cand = f"{cross_prefix}size"
+        if Path(cand).is_file() or shutil.which(cand):
+            return cand
+    for name in (
+        "riscv-none-elf-size",
+        "riscv64-none-elf-size",
+        "riscv64-unknown-elf-size",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+    xpack = (
+        Path.home() / ".local/xpacks/riscv-none-elf-gcc/"
+        "xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-size"
+    )
+    if xpack.is_file():
+        return str(xpack)
+    return "size"
+
+
 def read_elf_size(elf_path: Path = RPC_ELF) -> dict[str, int] | None:
     if not elf_path.is_file():
         return None
-    size_bin = Path(
-        "/Users/joaorosa/.local/xpacks/riscv-none-elf-gcc/"
-        "xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-size"
-    )
-    cmd = [str(size_bin) if size_bin.is_file() else "size", str(elf_path)]
+    cmd = [_find_size_binary(), str(elf_path)]
     try:
         out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
     except (OSError, subprocess.CalledProcessError):
