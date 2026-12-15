@@ -12,7 +12,8 @@ CORE_SOURCE = ROOT / "src/shrincs_core/primitives.c"
 
 @pytest.fixture(scope="module")
 def native_core(tmp_path_factory):
-    output = tmp_path_factory.mktemp("native-core") / "libshrincs_core.dylib"
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    output = tmp_path_factory.mktemp("native-core") / f"libshrincs_core{ext}"
     command = [
         "cc",
         "-std=c99",

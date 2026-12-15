@@ -1,5 +1,6 @@
 import ctypes
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,13 +15,30 @@ from Crypto.Signature import DSS
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_DIR = ROOT / "src/shrincs_core"
-PINNED_REF_PATH = Path("/Users/joaorosa/shrincs-bip/impl/shrincs.py")
+
+
+def _resolve_pinned_ref() -> Path:
+    env_ref = os.environ.get("SHRINCS_BIP_REF")
+    if env_ref:
+        return Path(env_ref)
+    for cand in (
+        ROOT / "vendor/shrincs-bip/impl/shrincs.py",
+        ROOT.parent / "shrincs-bip/impl/shrincs.py",
+        Path.home() / "shrincs-bip/impl/shrincs.py",
+    ):
+        if cand.is_file():
+            return cand
+    return Path.home() / "shrincs-bip/impl/shrincs.py"
+
+
+PINNED_REF_PATH = _resolve_pinned_ref()
 PINNED_REF_SHA256 = "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"
 
 
 @pytest.fixture(scope="module")
 def shrincs_lib(tmp_path_factory):
-    out = tmp_path_factory.mktemp("shrincs-full-core") / "libshrincs_full.dylib"
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    out = tmp_path_factory.mktemp("shrincs-full-core") / f"libshrincs_full{ext}"
     sources = [
         CORE_DIR / "primitives.c",
         CORE_DIR / "sha256_sw.c",

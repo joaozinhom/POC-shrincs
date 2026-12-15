@@ -16,6 +16,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -136,7 +137,26 @@ ROOT = Path(__file__).resolve().parents[2]
 CORE_DIR = ROOT / "src/shrincs_core"
 RPC_DIR = ROOT / "emulator/firmware/k210_shrincs_rpc"
 RPC_ELF = ROOT / "emulator/tests/build/k210_shrincs_rpc.elf"
-DEFAULT_RENODE = Path("/Users/joaorosa/.local/renode/Renode.app/Contents/MacOS/renode")
+
+
+def _default_renode_path() -> Path:
+    env_renode = os.environ.get("RENODE")
+    if env_renode:
+        return Path(env_renode)
+    found = shutil.which("renode")
+    if found:
+        return Path(found)
+    home = Path.home()
+    for candidate in (
+        home / ".local/renode/Renode.app/Contents/MacOS/renode",
+        home / ".local/renode/renode",
+    ):
+        if candidate.is_file():
+            return candidate
+    return home / ".local/renode/Renode.app/Contents/MacOS/renode"
+
+
+DEFAULT_RENODE = _default_renode_path()
 DEFAULT_STATE_SECTOR = ROOT / "emulator/artifacts/k210_state_sector.bin"
 
 RPC_REQ_ADDR = 0x80400000
@@ -271,7 +291,7 @@ class K210EmulatorBridge:
         state_sector_path: Path | None = None,
     ):
         self.renode_bin = Path(
-            renode_bin or os.environ.get("RENODE", str(DEFAULT_RENODE))
+            renode_bin or os.environ.get("RENODE") or _default_renode_path()
         )
         self.elf_path = Path(elf_path or RPC_ELF)
         self.state_sector_path = Path(state_sector_path or DEFAULT_STATE_SECTOR)

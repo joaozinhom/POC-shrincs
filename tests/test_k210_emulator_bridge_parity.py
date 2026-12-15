@@ -1,4 +1,5 @@
 import hashlib
+import os
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -12,7 +13,23 @@ from shrincs_poc.device_bridge import (
     POC_FXMSS_SHAPE_BALANCED,
 )
 
-PINNED_REF_PATH = Path("/Users/joaorosa/shrincs-bip/impl/shrincs.py")
+
+def _resolve_pinned_ref() -> Path:
+    env_ref = os.environ.get("SHRINCS_BIP_REF")
+    if env_ref:
+        return Path(env_ref)
+    root = Path(__file__).resolve().parents[1]
+    for cand in (
+        root / "vendor/shrincs-bip/impl/shrincs.py",
+        root.parent / "shrincs-bip/impl/shrincs.py",
+        Path.home() / "shrincs-bip/impl/shrincs.py",
+    ):
+        if cand.is_file():
+            return cand
+    return Path.home() / "shrincs-bip/impl/shrincs.py"
+
+
+PINNED_REF_PATH = _resolve_pinned_ref()
 PINNED_REF_SHA256 = "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"
 
 
