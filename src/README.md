@@ -1,31 +1,17 @@
-# Device source scaffold
+# Source Tree Overview
 
-Device firmware is not implemented and this directory is not buildable firmware. Host-side scaffolding exists; the planned device layout below is not present.
+Standalone MicroPython/MaixPy firmware is not built in this directory yet. Both the native C cryptographic core and the host Krux-style Python UI/bridge live here and are verified on host (`ctypes`) and inside the K210 RV64 Renode emulator (`emulator/firmware/k210_shrincs_rpc/`).
 
 ## What exists
 
-- `src/shrincs_poc/` — Python package with the standalone SHRINCS UI, pages, simulator, mock hardware, UI tree and QR decoder. It runs on the host under the simulator launcher and has no device build.
-- `src/shrincs_core/` — native C primitives in `primitives.c` and `primitives.h`, implementing `shrincs_f` and `shrincs_address_pack`. `tests/test_native_core.py` compiles and exercises them.
+- `src/shrincs_core/` - freestanding C99 cryptographic core:
+  - `primitives.{h,c}`: SHRINCS 22-byte address packing, tweakable `F`, and K210 POC BXMSS-8 constants.
+  - `sha256_sw.{h,c}`: pluggable SHA-256 backend interface, software FIPS 180-4 SHA-256, HMAC, PBKDF2, and HKDF.
+  - `shrincs.{h,c}`: full SHRINCS `keygen` (with optional 8,176-byte BXMSS-8 public node cache), `sign` (stateful FXMSS + stateless SLH-DSA), `verify`, and `pubkey_from_seckey`.
+  - `p521.{h,c}`: experimental NIST P-521 (`secp521r1`) ECDSA + SHA-512 + RFC 6979 for the Tripwire hybrid flow (non-normative).
+  - `kef_raw.{h,c}`: raw arbitrary-bytes KEF v20 (PBKDF2-HMAC-SHA256 + AES-256-GCM 4-byte tag) with pluggable hardware/software AES-GCM backend.
+- `src/shrincs_poc/` - Python UX, pages, simulator, Krux-style camera entropy validation, SD + animated `uUR` export, and dual crypto bridges (`K210EmulatorBridge` default + `NativeCBridge`).
 
-## Planned layout (not present)
+## Remaining target firmware gap
 
-Proposed minimal modules after plan and source-pin review:
-
-```text
-src/
-├── boot.py
-└── krux_poc/
-    ├── context.py
-    ├── pages/
-    │   ├── login.py
-    │   ├── home.py
-    │   ├── shrincs_key.py
-    │   ├── sign_message.py
-    │   ├── verify_signature.py
-    │   └── backup.py
-    ├── shrincs/       # reference core, then optional native binding
-    ├── key_record.py  # static secret record only, no counter
-    └── kef_record.py  # separate arbitrary-bytes envelope integration
-```
-
-The navigation should reuse Krux's `Page`/`Menu` callback pattern and keep delayed imports and explicit memory cleanup. Do not copy Krux wallet, PSBT, BIP39, address, firmware-update, or release code into this POC. Stateful signing must not be added without an approved rollback-resistant backend.
+To boot directly on physical K210 silicon without the host simulator, wrap `src/shrincs_core/` in a MaixPy MicroPython native C module (`modshrincs.c` / `micropython.mk`) and package a minimal standalone `_boot.py` image. Do not copy unrelated Krux wallet, BIP39, or mainnet Bitcoin signing flows into this POC. Stateful signing on flash/SD remains research-only because K210 lacks rollback-resistant storage.

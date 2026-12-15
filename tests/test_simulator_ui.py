@@ -5,7 +5,12 @@ import tomllib
 from pathlib import Path
 from unittest import mock
 
-from shrincs_poc.ui_tree import HOME_LABELS, LOGIN_LABELS, MESSAGE_SOURCE_LABELS, SIGN_LABELS
+from shrincs_poc.ui_tree import (
+    HOME_LABELS,
+    LOGIN_LABELS,
+    MESSAGE_SOURCE_LABELS,
+    SIGN_LABELS,
+)
 
 KRUX_DEVICE_CONSTANTS = {
     "AMIGO": "maixpy_amigo",
@@ -240,7 +245,9 @@ class SimulatorUiTests(unittest.TestCase):
     def test_touch_coordinates_map_to_centered_portrait_lcd(self):
         from shrincs_poc.hardware import window_to_lcd
 
-        self.assertEqual(window_to_lcd((240, 384), (0, 0, 480, 768), (240, 320)), (120, 160))
+        self.assertEqual(
+            window_to_lcd((240, 384), (0, 0, 480, 768), (240, 320)), (120, 160)
+        )
         self.assertEqual(window_to_lcd((0, 0), (0, 0, 480, 768), (240, 320)), (0, 0))
         self.assertIsNone(window_to_lcd((-1, 0), (0, 0, 480, 768), (240, 320)))
 
@@ -284,7 +291,6 @@ class SimulatorUiTests(unittest.TestCase):
         self.assertTrue(buttons.buttons_control.page_event_flag)
         app.handle_key_event(1073741906, buttons)
         self.assertTrue(buttons.buttons_control.page_prev_event_flag)
-
 
     def test_simulator_uses_opencv_qr_decoder_without_native_zbar(self):
         from shrincs_poc.qr_decoder import install_qr_decoder

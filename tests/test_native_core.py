@@ -94,7 +94,9 @@ def test_f_matches_shrincs_sha256_input_format(native_core):
     assert seen == [pk_seed + bytes(48) + address + message]
 
 
-def test_f_repeated_calls_after_intermediate_clear_still_match_expected_hash(native_core):
+def test_f_repeated_calls_after_intermediate_clear_still_match_expected_hash(
+    native_core,
+):
     seen = []
     callback = sha256_callback(seen=seen)
     f = shrincs_f(native_core, callback)
@@ -133,7 +135,9 @@ def test_f_repeated_calls_after_intermediate_clear_still_match_expected_hash(nat
         assert seen[-1] == pk_seed + bytes(48) + address + message
 
 
-def test_f_returns_error_without_writing_output_on_hash_failure_or_bad_address(native_core):
+def test_f_returns_error_without_writing_output_on_hash_failure_or_bad_address(
+    native_core,
+):
     callback = sha256_callback(fail=True)
     f = shrincs_f(native_core, callback)
     pk_seed = bytes(range(16))
@@ -183,10 +187,10 @@ def test_address_pack_uses_big_endian_fields_and_rejects_unknown_type(native_cor
     pack.restype = ctypes.c_int
 
     address = (ctypes.c_uint8 * 22)()
-    result = pack(address, 7, 0x0102030405060708, 16, 0x11223344, 0x55667788, 0x99AABBCC)
-    expected = bytes.fromhex(
-        "07 0102030405060708 10 11223344 55667788 99aabbcc"
+    result = pack(
+        address, 7, 0x0102030405060708, 16, 0x11223344, 0x55667788, 0x99AABBCC
     )
+    expected = bytes.fromhex("07 0102030405060708 10 11223344 55667788 99aabbcc")
     assert result == 0
     assert bytes(address) == expected
     assert pack(address, 7, 0, 7, 0, 0, 0) != 0
@@ -258,15 +262,18 @@ def test_address_pack_and_f_reject_null_pointers(native_core):
 
 
 @pytest.mark.parametrize("address_type", [1, 2, 4, 5, 6, 17, 18, 21, 22])
-def test_f_rejects_non_f_address_types_without_touching_output(native_core, address_type):
+def test_f_rejects_non_f_address_types_without_touching_output(
+    native_core, address_type
+):
     callback = sha256_callback()
     f = shrincs_f(native_core, callback)
     pk_seed = byte_buffer(bytes(range(16)))
-    address = byte_buffer(bytes(range(9)) + bytes([address_type]) + bytes(range(10, 22)))
+    address = byte_buffer(
+        bytes(range(9)) + bytes([address_type]) + bytes(range(10, 22))
+    )
     message = byte_buffer(bytes(range(16)))
     output = (ctypes.c_uint8 * 16)()
     output[:] = b"\x55" * 16
 
     assert f(callback, None, pk_seed, address, message, output) == -1
     assert bytes(output) == b"\x55" * 16
-

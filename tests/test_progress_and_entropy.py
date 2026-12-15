@@ -117,7 +117,9 @@ def test_k210_emulator_streams_live_uart_progress_events(tmp_path):
         hashlib.sha256(b"stream-frame-1").digest(),
         hashlib.sha256(b"stream-frame-2").digest(),
     ]
-    res = emu.derive_seed_hkdf(frames, progress_cb=lambda p, s, d: events.append((p, s, d)))
+    res = emu.derive_seed_hkdf(
+        frames, progress_cb=lambda p, s, d: events.append((p, s, d))
+    )
     assert len(res.seed) == 48
     stages = [s for _, s, _ in events]
     percents = [p for p, _, _ in events]

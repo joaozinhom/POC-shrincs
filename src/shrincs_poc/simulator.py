@@ -1,5 +1,6 @@
 import gc
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -26,6 +27,7 @@ from .export import (
     encode_animated_ur_parts,
     encode_envelope,
     export_to_sd,
+    find_latest_sd_export,
     format_review_text,
 )
 from .hardware import MockContext
@@ -103,6 +105,7 @@ class SimulatorApp:
         import runtime
 
         self.ctx = MockContext(device)
+        self.ctx.input.is_running = lambda: self.running
         self.board_config = runtime.BOARD_CONFIG
         self.sequence_executor = runtime.SEQUENCE_EXECUTOR
         self.running = True
@@ -202,7 +205,9 @@ class SimulatorApp:
             if hasattr(self.ctx.display, "draw_progress"):
                 self.ctx.display.draw_progress(title, stage, percent, detail)
             else:
-                self.ctx.display.draw_centered_text(f"{title}\n{stage} ({percent}%)\n{detail}")
+                self.ctx.display.draw_centered_text(
+                    f"{title}\n{stage} ({percent}%)\n{detail}"
+                )
 
         return _cb
 
@@ -317,11 +322,16 @@ class SimulatorApp:
 
         self.key_seckey = raw[:82]
         self.key_p521_priv = raw[82:148]
-        # Extract SHRINCS 48B pubkey (pk_seed || sl_root || sf_root)
-        self.key_pubkey = self.key_seckey[32:64] + self.key_seckey[66:82]
-        # Derive P-521 pubkey via native C/P-521 helper using exact same C core
-        self.key_p521_pub = self._derive_p521_pub(self.key_p521_priv)
-        self.key_fingerprint = hashlib.sha256(self.key_pubkey).digest()
+        # Derive SHRINCS 48B pubkey and P-521 133B pubkey on the active backend (K210 RV64 or host C)
+        sh_pk_res = self.bridge.derive_shrincs_pubkey(
+            self.key_seckey, progress_cb=self._make_progress_cb("K210 SHRINCS Pubkey")
+        )
+        p5_pk_res = self.bridge.derive_p521_pubkey(
+            self.key_p521_priv, progress_cb=self._make_progress_cb("K210 P-521 Pubkey")
+        )
+        self.key_pubkey = sh_pk_res.pubkey
+        self.key_p521_pub = p5_pk_res.pubkey
+        self.key_fingerprint = sh_pk_res.fingerprint
         self.key_bxmss8_cache = None
         # Spec safety rule: restored static backup MUST start stateless-only!
         self.stateful_allowed = False
@@ -336,18 +346,6 @@ class SimulatorApp:
             f"RV64 inst: {dec.minstret}"
         )
         return 1
-
-    @staticmethod
-    def _derive_p521_pub(p521_priv: bytes) -> bytes:
-        import ctypes
-
-        lib = NativeCBridge._load_lib()
-        lib.p521_pubkey_from_priv.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
-        lib.p521_pubkey_from_priv.restype = ctypes.c_int
-        pub = ctypes.create_string_buffer(133)
-        if lib.p521_pubkey_from_priv(p521_priv, pub) != 0:
-            raise ValueError("Invalid P-521 private key in KEF backup")
-        return pub.raw
 
     def show_public_key(self):
         if self.key_pubkey is None:
@@ -364,12 +362,43 @@ class SimulatorApp:
             if self.stateful_allowed
             else "Stateless-only (restored)"
         )
-        self._show_message_and_wait(
-            "Public Key Fingerprints\n"
-            f"SHRINCS: {sh_fp}...\n"
-            f"P-521:   {p5_fp}...\n"
-            f"State: {mode_str}"
+        action = self._show_message_and_wait(
+            "Public Key (48B SHRINCS)\n"
+            f"PK: {self.key_pubkey.hex()[:16]}...\n"
+            f"SHRINCS FP: {sh_fp}\n"
+            f"P-521 FP:   {p5_fp}\n"
+            f"State: {mode_str}\n"
+            "ENTER=QR+SD  BACK=Home"
         )
+        if action == "back":
+            return 0
+
+        self.sd_dir.mkdir(parents=True, exist_ok=True)
+        (self.sd_dir / "shrincs_pubkey.bin").write_bytes(self.key_pubkey)
+        pub_doc = {
+            "shrincs_pubkey_hex": self.key_pubkey.hex(),
+            "shrincs_sha256": hashlib.sha256(self.key_pubkey).hexdigest(),
+            "p521_pubkey_hex": self.key_p521_pub.hex() if self.key_p521_pub else None,
+            "p521_sha256": (
+                hashlib.sha256(self.key_p521_pub).hexdigest()
+                if self.key_p521_pub
+                else None
+            ),
+            "stateful_allowed": self.stateful_allowed,
+            "leaf_counter": self.leaf_counter,
+        }
+        (self.sd_dir / "shrincs_pubkey.json").write_text(
+            json.dumps(pub_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+
+        if hasattr(self.ctx.display, "draw_qr"):
+            ur_parts = encode_animated_ur_parts(self.key_pubkey, max_fragment_len=200)
+            if ur_parts:
+                self.ctx.display.draw_qr(
+                    ur_parts[0],
+                    subtitle=f"SHRINCS PK (48B)\nSaved to SD  Any key=Back",
+                )
+                self.ctx.input.wait_for_button()
         return 0
 
     # ==================== Signing & Export (SD + Animated UR QR) ====================
@@ -395,9 +424,7 @@ class SimulatorApp:
 
     def load_message_overflow(self):
         # Deliberately >96 chars to exercise decision #9 (show final hashes only on overflow)
-        msg = (
-            b"PSBT_OVERFLOW_PAYLOAD:" + b"0123456789abcdef" * 16
-        )
+        msg = b"PSBT_OVERFLOW_PAYLOAD:" + b"0123456789abcdef" * 16
         return self._review_sign_and_export(msg, source="overflow")
 
     def _review_sign_and_export(self, message: bytes, source: str):
@@ -408,9 +435,7 @@ class SimulatorApp:
         ctx = CTX_HYBRID_P521 if self._sign_hybrid else CTX_SHRINCS_MSG
         mode_label = "SHRINCS+P-521 (PSBT)" if self._sign_hybrid else "SHRINCS Message"
         review = format_review_text(message, ctx, mode_label)
-        action = self._show_message_and_wait(
-            review + "\n\nENTER=Sign  BACK=Cancel"
-        )
+        action = self._show_message_and_wait(review + "\n\nENTER=Sign  BACK=Cancel")
         if action == "back":
             return 0
 
@@ -430,7 +455,9 @@ class SimulatorApp:
                 progress_cb=self._make_progress_cb(f"{sign_title}+P521"),
             )
             env_mode = (
-                MODE_HYBRID_P521_STATEFUL if res.was_stateful else MODE_HYBRID_P521_STATELESS
+                MODE_HYBRID_P521_STATEFUL
+                if res.was_stateful
+                else MODE_HYBRID_P521_STATELESS
             )
             raw_sig = res.shrincs_sig + (res.p521_sig or b"")
         else:
@@ -481,6 +508,7 @@ class SimulatorApp:
                 "msg_sha256": hashlib.sha256(message).hexdigest(),
                 "ctx_hex": ctx.hex(),
             },
+            message=message,
         )
         self.last_exported_envelope_path = paths["envelope"]
         self.last_message_bytes = message
@@ -511,18 +539,19 @@ class SimulatorApp:
         return 0
 
     def verify_signature(self):
-        """Verify latest exported signature envelope on K210 RV64."""
-        if (
-            self.last_exported_envelope_path is None
-            or not self.last_exported_envelope_path.is_file()
-        ):
-            self._show_message_and_wait(
-                "No exported signature yet.\nSign a message first."
-            )
-            return 0
-
-        env = decode_envelope(self.last_exported_envelope_path.read_bytes())
+        """Verify latest exported signature envelope on K210 RV64 (works from Login too)."""
+        env_path = self.last_exported_envelope_path
         message = self.last_message_bytes
+        if env_path is None or not env_path.is_file():
+            found = find_latest_sd_export(self.sd_dir)
+            if found is None:
+                self._show_message_and_wait(
+                    "No exported signature yet.\nSign a message first."
+                )
+                return 0
+            env_path, message = found
+
+        env = decode_envelope(env_path.read_bytes())
         self.ctx.display.draw_centered_text(
             f"Verifying on {self.bridge.backend_name}..."
         )
@@ -600,7 +629,12 @@ def run(device, sequence="", backend="emulator", log_level="INFO"):
     import runtime
 
     configure_backend_logging(log_level)
-    BACKEND_LOGGER.info("Simulator starting: device=%s backend=%s log_level=%s", device, backend, log_level)
+    BACKEND_LOGGER.info(
+        "Simulator starting: device=%s backend=%s log_level=%s",
+        device,
+        backend,
+        log_level,
+    )
 
     krux_root = Path(
         os.environ.get("KRUX_ROOT", Path(__file__).resolve().parents[3] / "krux")
@@ -654,9 +688,11 @@ def run(device, sequence="", backend="emulator", log_level="INFO"):
                             touchscreen = (
                                 runtime.GT911.touch_control
                                 if device == devices.WONDER_K
-                                else runtime.CST816.touch_control
-                                if device == devices.EMBEDFIRE
-                                else runtime.FT6X36.touch_control
+                                else (
+                                    runtime.CST816.touch_control
+                                    if device == devices.EMBEDFIRE
+                                    else runtime.FT6X36.touch_control
+                                )
                             )
                             app.ctx.input.push_touch(
                                 *event.pos,
@@ -674,7 +710,9 @@ def run(device, sequence="", backend="emulator", log_level="INFO"):
                 app.ctx.display.viewport = rect
                 case_image = runtime.CASE_IMAGE
                 if case_image is not None:
-                    screen.blit(case_image, case_image.get_rect(center=screen.get_rect().center))
+                    screen.blit(
+                        case_image, case_image.get_rect(center=screen.get_rect().center)
+                    )
                 screen.blit(scaled, rect)
             pg.display.flip()
     finally:

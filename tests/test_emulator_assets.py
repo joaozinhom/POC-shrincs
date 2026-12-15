@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 import unittest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 EMULATOR = ROOT / "emulator"
 
@@ -50,7 +49,9 @@ class EmulatorAssetGuardrailTests(unittest.TestCase):
                 f"host UART TX enable bypass in {script.name}",
             )
             self.assertIn(
-                "SetSerialExecution True", text, f"missing serial execution in {script.name}"
+                "SetSerialExecution True",
+                text,
+                f"missing serial execution in {script.name}",
             )
 
     def test_k210_soc_platform_enforces_real_sram_aliases_and_no_zero_mapping(self):
@@ -80,7 +81,9 @@ class EmulatorAssetGuardrailTests(unittest.TestCase):
             self.assertIn(decl, repl)
 
     def test_k210_amigo_board_wires_flash_sdcard_and_lcd(self):
-        repl = (EMULATOR / "renode/platforms/k210_amigo.repl").read_text(encoding="utf-8")
+        repl = (EMULATOR / "renode/platforms/k210_amigo.repl").read_text(
+            encoding="utf-8"
+        )
         self.assertIn('using "./k210_soc.repl"', repl)
         self.assertIn("K210W25qxxFlash", repl)
         self.assertIn("controller: spi3", repl)
@@ -97,12 +100,16 @@ class EmulatorAssetGuardrailTests(unittest.TestCase):
             self.assertTrue((periph_dir / filename).is_file(), f"missing {filename}")
 
     def test_crypto_peripherals_do_not_bypass_to_host_crypto_library(self):
-        sha_cs = (EMULATOR / "renode/peripherals/K210Sha256.cs").read_text(encoding="utf-8")
+        sha_cs = (EMULATOR / "renode/peripherals/K210Sha256.cs").read_text(
+            encoding="utf-8"
+        )
         self.assertNotIn("System.Security.Cryptography", sha_cs)
         self.assertIn("CompressBlock", sha_cs)
         self.assertIn("SysctlShaBit = 26", sha_cs)
 
-        aes_cs = (EMULATOR / "renode/peripherals/K210Aes.cs").read_text(encoding="utf-8")
+        aes_cs = (EMULATOR / "renode/peripherals/K210Aes.cs").read_text(
+            encoding="utf-8"
+        )
         self.assertNotIn("System.Security.Cryptography", aes_cs)
         self.assertIn("EncryptBlock", aes_cs)
         self.assertIn("Gf128Mul", aes_cs)

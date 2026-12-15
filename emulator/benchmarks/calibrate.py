@@ -53,12 +53,16 @@ def correlate_and_calibrate(
 
     hw_workloads = hardware_capture.get("workloads", {})
     if not hw_workloads:
-        raise CalibrationMismatchError("Hardware capture contains no workload measurements")
+        raise CalibrationMismatchError(
+            "Hardware capture contains no workload measurements"
+        )
 
     samples = []
     for name, hw_entry in hw_workloads.items():
         if name not in emu_workloads:
-            raise CalibrationMismatchError(f"Unknown workload in hardware capture: {name}")
+            raise CalibrationMismatchError(
+                f"Unknown workload in hardware capture: {name}"
+            )
         emu_entry = emu_workloads[name]
         if hw_entry.get("digest_hex") != emu_entry.get("digest_hex"):
             raise CalibrationMismatchError(
@@ -72,11 +76,15 @@ def correlate_and_calibrate(
                 minstret = float(emu_entry[m_key])
                 mcycle = float(hw_entry[c_key])
                 if minstret <= 0 or mcycle <= 0:
-                    raise CalibrationMismatchError(f"Non-positive counter for {name}.{backend}")
+                    raise CalibrationMismatchError(
+                        f"Non-positive counter for {name}.{backend}"
+                    )
                 samples.append((f"{name}.{backend}", minstret, mcycle))
 
     if not samples:
-        raise CalibrationMismatchError("No matching (minstret, mcycle) sample pairs found")
+        raise CalibrationMismatchError(
+            "No matching (minstret, mcycle) sample pairs found"
+        )
 
     # Fit zero-intercept linear scale: predicted_mcycle = cpi * minstret
     # minimizing sum((mcycle - cpi * minstret)^2)
@@ -120,7 +128,9 @@ def correlate_and_calibrate(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="WP6 K210 emulator hardware calibration")
+    parser = argparse.ArgumentParser(
+        description="WP6 K210 emulator hardware calibration"
+    )
     parser.add_argument("--emulator-manifest", type=Path, required=True)
     parser.add_argument("--hardware-capture", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
@@ -146,7 +156,9 @@ def main(argv: list[str] | None = None) -> int:
             "error": str(exc),
         }
         if args.output is not None:
-            args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            args.output.write_text(
+                json.dumps(report, indent=2) + "\n", encoding="utf-8"
+            )
         print(f"error: {exc}")
         return 2
 
