@@ -77,6 +77,13 @@
 #define OP_KEF_ENCRYPT      6u
 #define OP_KEF_DECRYPT      7u
 #define OP_DERIVE_SEED_HKDF 8u
+#define OP_P521_PUBKEY      9u
+#define OP_SHRINCS_PUBKEY   10u
+#define OP_P521_KEYGEN      11u
+#define OP_P521_SIGN        12u
+#define OP_P521_VERIFY      13u
+
+#define KEYGEN_FLAG_PURE_SHRINCS   (1u << 0)
 
 #define SIGN_FLAG_USE_STATE_CTR    (1u << 0)
 #define SIGN_FLAG_FLASH_STORE_SIGN (1u << 1)
@@ -567,15 +574,22 @@ int main(void) {
                 (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u) ? &g_bxmss8_cache : NULL
             );
             if (status == 0) {
-                rpc_progress_cb(NULL, "P521_KEYGEN", 0, 1);
-                status = p521_keygen_from_seed(seed, p521_priv, p521_pub);
-                rpc_progress_cb(NULL, "P521_KEYGEN", 1, 1);
+                if (flags & KEYGEN_FLAG_PURE_SHRINCS) {
+                    memset(p521_priv, 0, P521_SCALAR_BYTES);
+                    memset(p521_pub, 0, P521_PUBKEY_UNCOMPRESSED_BYTES);
+                } else {
+                    rpc_progress_cb(NULL, "P521_KEYGEN", 0, 1);
+                    status = p521_keygen_from_seed(seed, p521_priv, p521_pub);
+                    rpc_progress_cb(NULL, "P521_KEYGEN", 1, 1);
+                }
             }
             if (status == 0) {
                 k210_sha256_one_shot(NULL, pk_out, 48, fp_out);
-                /* Initialize Store-then-Sign state counter = 0 on SPI3 W25Q128 flash */
-                flash_state_commit(pk_out, 0);
-                rpc_progress_cb(NULL, "FLASH_INIT", 1, 1);
+                if (!(flags & KEYGEN_FLAG_PURE_SHRINCS)) {
+                    /* Initialize Store-then-Sign state counter = 0 on SPI3 W25Q128 flash */
+                    flash_state_commit(pk_out, 0);
+                    rpc_progress_cb(NULL, "FLASH_INIT", 1, 1);
+                }
                 if (g_bxmss8_cache.valid) {
                     memcpy(cache_out, g_bxmss8_cache.nodes, sizeof(g_bxmss8_cache.nodes));
                     resp->out_len = 361u + (uint32_t)sizeof(g_bxmss8_cache.nodes);
@@ -798,6 +812,71 @@ int main(void) {
             if (status == 0) {
                 k210_sha256_one_shot(NULL, out, 48, out + 48);
                 resp->out_len = 80u;
+            }
+        }
+    } else if (op == OP_P521_PUBKEY) {
+        /* Input: p521_priv[66]; Output: p521_pub[133] || fp[32] */
+        if (in_len >= P521_SCALAR_BYTES) {
+            rpc_progress_cb(NULL, "P521_PUBKEY", 0, 1);
+            status = p521_pubkey_from_priv(in, out);
+            rpc_progress_cb(NULL, "P521_PUBKEY", 1, 1);
+            if (status == 0) {
+                k210_sha256_one_shot(NULL, out, P521_PUBKEY_UNCOMPRESSED_BYTES, out + P521_PUBKEY_UNCOMPRESSED_BYTES);
+                resp->out_len = (uint32_t)(P521_PUBKEY_UNCOMPRESSED_BYTES + 32u);
+            }
+        }
+    } else if (op == OP_SHRINCS_PUBKEY) {
+        /* Input: seckey[82]; Output: pubkey[48] || fp[32] */
+        if (in_len >= SHRINCS_SECKEY_BYTES) {
+            rpc_progress_cb(NULL, "SHRINCS_PUBKEY", 0, 1);
+            status = shrincs_pubkey_from_seckey(in, out);
+            rpc_progress_cb(NULL, "SHRINCS_PUBKEY", 1, 1);
+            if (status == 0) {
+                k210_sha256_one_shot(NULL, out, SHRINCS_PUBKEY_BYTES, out + SHRINCS_PUBKEY_BYTES);
+                resp->out_len = (uint32_t)(SHRINCS_PUBKEY_BYTES + 32u);
+            }
+        }
+    } else if (op == OP_P521_KEYGEN) {
+        /* Input: seed[48]; Output: p521_priv[66] || p521_pub[133] || fp[32] */
+        if (in_len >= SHRINCS_SEED_BYTES) {
+            rpc_progress_cb(NULL, "P521_KEYGEN", 0, 1);
+            status = p521_keygen_from_seed(in, out, out + P521_SCALAR_BYTES);
+            rpc_progress_cb(NULL, "P521_KEYGEN", 1, 1);
+            if (status == 0) {
+                k210_sha256_one_shot(
+                    NULL, out + P521_SCALAR_BYTES, P521_PUBKEY_UNCOMPRESSED_BYTES,
+                    out + P521_SCALAR_BYTES + P521_PUBKEY_UNCOMPRESSED_BYTES
+                );
+                resp->out_len = (uint32_t)(P521_SCALAR_BYTES + P521_PUBKEY_UNCOMPRESSED_BYTES + 32u);
+            }
+        }
+    } else if (op == OP_P521_SIGN) {
+        /* Input: p521_priv[66] || msg_len(4) || msg; Output: p521_sig[132] */
+        if (in_len >= P521_SCALAR_BYTES + 4u) {
+            uint32_t msg_len = load_le32(in + P521_SCALAR_BYTES);
+            const uint8_t *msg_ptr = in + P521_SCALAR_BYTES + 4u;
+            if (P521_SCALAR_BYTES + 4u + msg_len <= in_len) {
+                rpc_progress_cb(NULL, "P521_SIGN", 0, 1);
+                status = p521_sign(in, msg_ptr, msg_len, out);
+                rpc_progress_cb(NULL, "P521_SIGN", 1, 1);
+                if (status == 0) {
+                    resp->out_len = P521_SIG_BYTES;
+                }
+            }
+        }
+    } else if (op == OP_P521_VERIFY) {
+        /* Input: p521_pub[133] || p521_sig[132] || msg_len(4) || msg */
+        if (in_len >= P521_PUBKEY_UNCOMPRESSED_BYTES + P521_SIG_BYTES + 4u) {
+            const uint8_t *p521_pub = in;
+            const uint8_t *p521_sig = in + P521_PUBKEY_UNCOMPRESSED_BYTES;
+            uint32_t msg_len = load_le32(in + P521_PUBKEY_UNCOMPRESSED_BYTES + P521_SIG_BYTES);
+            const uint8_t *msg_ptr = in + P521_PUBKEY_UNCOMPRESSED_BYTES + P521_SIG_BYTES + 4u;
+            if (P521_PUBKEY_UNCOMPRESSED_BYTES + P521_SIG_BYTES + 4u + msg_len <= in_len) {
+                rpc_progress_cb(NULL, "VERIFY_P521", 0, 1);
+                int v = p521_verify(p521_pub, msg_ptr, msg_len, p521_sig);
+                rpc_progress_cb(NULL, "VERIFY_P521", 1, 1);
+                status = (v < 0) ? v : 0;
+                resp->aux0 = (v == 1) ? 1u : 0u;
             }
         }
     }

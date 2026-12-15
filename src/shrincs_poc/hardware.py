@@ -55,9 +55,8 @@ class Display:
 
     @_surface_locked
     def clear(self):
-        import runtime
-
-        runtime.LCD.clear(0x0000)
+        self.surface.fill((0, 0, 0))
+        self._refresh()
 
     @_surface_locked
     def draw_centered_text(self, text):
@@ -139,11 +138,15 @@ class Display:
             for c, ch in enumerate(row):
                 if ch == "1":
                     pg.draw.rect(
-                        self.surface, (0, 0, 0), (ox + c * cell, oy + r * cell, cell, cell)
+                        self.surface,
+                        (0, 0, 0),
+                        (ox + c * cell, oy + r * cell, cell, cell),
                     )
         if subtitle:
             pg.draw.rect(
-                self.surface, (0, 0, 0), (0, self.height - caption_h, self.width, caption_h)
+                self.surface,
+                (0, 0, 0),
+                (0, self.height - caption_h, self.width, caption_h),
             )
             y = self.height - caption_h + 4
             for line in str(subtitle).splitlines()[:2]:
@@ -169,11 +172,15 @@ class Display:
         y = max(12, self.height // 2 - lh * 3)
 
         title_surf, _ = font.render(str(title), lcd.rgb565torgb888(0xFF07))
-        self.surface.blit(title_surf, (max(4, (self.width - title_surf.get_width()) // 2), y))
+        self.surface.blit(
+            title_surf, (max(4, (self.width - title_surf.get_width()) // 2), y)
+        )
         y += lh + 8
 
         stage_surf, _ = font.render(f"{stage} ({pct}%)", lcd.rgb565torgb888(0xFFFF))
-        self.surface.blit(stage_surf, (max(4, (self.width - stage_surf.get_width()) // 2), y))
+        self.surface.blit(
+            stage_surf, (max(4, (self.width - stage_surf.get_width()) // 2), y)
+        )
         y += lh + 10
 
         bar_margin = max(16, self.width // 10)
@@ -189,7 +196,9 @@ class Display:
 
         if detail:
             det_surf, _ = font.render(str(detail), lcd.rgb565torgb888(0xC618))
-            self.surface.blit(det_surf, (max(4, (self.width - det_surf.get_width()) // 2), y))
+            self.surface.blit(
+                det_surf, (max(4, (self.width - det_surf.get_width()) // 2), y)
+            )
         self._refresh()
 
     @staticmethod
@@ -220,6 +229,7 @@ class MockInput:
         self.touch = None
         self.sequence = None
         self.sequence_board_config = None
+        self.is_running = None
         self.width = 240
         self.height = 320
 
@@ -235,20 +245,20 @@ class MockInput:
     def release_touch(self):
         pass
 
-    def next_action(self):
+    def next_action(self, accept_any_touch=False):
         if self.keys:
             return self.keys.pop(0)
         if self.touch is not None:
             _, y = self.touch
             self.touch = None
             if self.display is None:
-                return None
+                return ("touch", None) if accept_any_touch else None
             row = menu_row_index(y, self.display.menu_row_bounds)
-            return ("touch", row) if row is not None else None
+            if row is not None:
+                return ("touch", row)
+            return ("touch", None) if accept_any_touch else None
         if self.sequence is not None:
-            return self.sequence_action(
-                self.sequence, self.sequence_board_config
-            )
+            return self.sequence_action(self.sequence, self.sequence_board_config)
         return None
 
     def sequence_action(self, sequence, board_config):
@@ -275,11 +285,17 @@ class MockInput:
             return KEY_ACTIONS.get(key)
         return None
 
-    def wait_for_button(self):
-        while True:
-            action = self.next_action()
+    def wait_for_button(self, should_continue=None):
+        import time
+
+        check = should_continue if should_continue is not None else self.is_running
+        while check is None or check():
+            action = self.next_action(accept_any_touch=True)
             if action is not None:
                 return action
+            time.sleep(0.01)
+        return "back"
+
 
 class MockContext:
     def __init__(self, device):

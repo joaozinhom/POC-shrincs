@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 CALIBRATE_SCRIPT = ROOT / "emulator/benchmarks/calibrate.py"
 FLASH_BUILDER_SCRIPT = ROOT / "emulator/tests/wp4/build_flash_image.py"
@@ -106,7 +105,9 @@ def test_calibration_exact_linear_fit_reports_zero_error(calibrate_mod):
     assert report["error_bounds"]["rmse_relative_error_pct"] < 0.01
 
 
-def test_calibration_noisy_hardware_capture_computes_positive_error_bounds(calibrate_mod):
+def test_calibration_noisy_hardware_capture_computes_positive_error_bounds(
+    calibrate_mod,
+):
     manifest = _sample_manifest()
     hardware = {
         "device": "sipeed-maix-dock",
@@ -206,7 +207,10 @@ def test_calibrate_cli_returns_zero_uncalibrated_and_two_on_mismatch(tmp_path):
         check=False,
     )
     assert res_ok.returncode == 0, res_ok.stderr
-    assert json.loads(out_uncal.read_text(encoding="utf-8"))["status"] == "uncalibrated_no_hardware_data"
+    assert (
+        json.loads(out_uncal.read_text(encoding="utf-8"))["status"]
+        == "uncalibrated_no_hardware_data"
+    )
 
     res_bad = subprocess.run(
         [
@@ -237,7 +241,10 @@ def test_benchmark_schemas_require_honesty_fields():
         assert key in manifest_schema["required"]
     for key in ("status", "emulator_elf_sha256", "timing_claim_allowed"):
         assert key in calibration_schema["required"]
-    assert "uncalibrated_no_hardware_data" in calibration_schema["properties"]["status"]["enum"]
+    assert (
+        "uncalibrated_no_hardware_data"
+        in calibration_schema["properties"]["status"]["enum"]
+    )
 
 
 def test_kboot_config_entry_encoding_matches_big_endian_layout(flash_builder_mod):
@@ -283,10 +290,22 @@ def test_kboot_app_block_and_flash_image_layout(flash_builder_mod, tmp_path):
     assert data[:16] == b"\xff" * 16
 
     # Main config at 0x4000 has Slot A then Slot B
-    main_magic_a, main_addr_a, main_size_a, _ = struct.unpack(">IIII", data[0x4000:0x4010])
-    main_magic_b, main_addr_b, main_size_b, _ = struct.unpack(">IIII", data[0x4020:0x4030])
-    assert (main_magic_a, main_addr_a, main_size_a) == (0x5AA5D0CD, 0x00080000, len(payload_a))
-    assert (main_magic_b, main_addr_b, main_size_b) == (0x5AA5D0CD, 0x00390000, len(payload_b))
+    main_magic_a, main_addr_a, main_size_a, _ = struct.unpack(
+        ">IIII", data[0x4000:0x4010]
+    )
+    main_magic_b, main_addr_b, main_size_b, _ = struct.unpack(
+        ">IIII", data[0x4020:0x4030]
+    )
+    assert (main_magic_a, main_addr_a, main_size_a) == (
+        0x5AA5D0CD,
+        0x00080000,
+        len(payload_a),
+    )
+    assert (main_magic_b, main_addr_b, main_size_b) == (
+        0x5AA5D0CD,
+        0x00390000,
+        len(payload_b),
+    )
 
     # Backup config at 0x5000 points to Slot B
     bak_magic, bak_addr, bak_size, _ = struct.unpack(">IIII", data[0x5000:0x5010])

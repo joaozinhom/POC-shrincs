@@ -10,7 +10,9 @@ BOOT_CONFIG_MAIN = 0x00004000
 BOOT_CONFIG_BACKUP = 0x00005000
 SLOT_A_ADDR = 0x00080000
 SLOT_B_ADDR = 0x00390000
-MAGIC_ACTIVE_SHA256_SIZE = 0x5AA5D0CD  # MAGIC_ID 0x5AA5D0C0 | ACTIVE(1) | SHA256(4) | SIZE(8)
+MAGIC_ACTIVE_SHA256_SIZE = (
+    0x5AA5D0CD  # MAGIC_ID 0x5AA5D0C0 | ACTIVE(1) | SHA256(4) | SIZE(8)
+)
 
 
 def encode_config_entry(magic: int, address: int, size: int, name: str) -> bytes:
@@ -41,14 +43,17 @@ def main() -> int:
     image = bytearray(b"\xff" * total_size)
 
     # Main config sector: Slot A first, Slot B second
-    main_cfg = (
-        encode_config_entry(MAGIC_ACTIVE_SHA256_SIZE, SLOT_A_ADDR, len(slot_a_raw), "SLOT_A")
-        + encode_config_entry(MAGIC_ACTIVE_SHA256_SIZE, SLOT_B_ADDR, len(slot_b_raw), "SLOT_B")
+    main_cfg = encode_config_entry(
+        MAGIC_ACTIVE_SHA256_SIZE, SLOT_A_ADDR, len(slot_a_raw), "SLOT_A"
+    ) + encode_config_entry(
+        MAGIC_ACTIVE_SHA256_SIZE, SLOT_B_ADDR, len(slot_b_raw), "SLOT_B"
     )
     image[BOOT_CONFIG_MAIN : BOOT_CONFIG_MAIN + len(main_cfg)] = main_cfg
 
     # Backup config sector: Slot B
-    backup_cfg = encode_config_entry(MAGIC_ACTIVE_SHA256_SIZE, SLOT_B_ADDR, len(slot_b_raw), "SLOT_B")
+    backup_cfg = encode_config_entry(
+        MAGIC_ACTIVE_SHA256_SIZE, SLOT_B_ADDR, len(slot_b_raw), "SLOT_B"
+    )
     image[BOOT_CONFIG_BACKUP : BOOT_CONFIG_BACKUP + len(backup_cfg)] = backup_cfg
 
     image[SLOT_A_ADDR : SLOT_A_ADDR + len(slot_a_blk)] = slot_a_blk

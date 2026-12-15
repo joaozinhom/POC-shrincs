@@ -47,7 +47,9 @@ def _create_page_stub(mocker, actions, running=True):
         (["back"], 0, MENU_EXIT),
     ],
 )
-def test_menu_button_navigation_and_wraparound(mocker, actions, expected_index, expected_result):
+def test_menu_button_navigation_and_wraparound(
+    mocker, actions, expected_index, expected_result
+):
     callbacks = [mocker.Mock(return_value=MENU_CONTINUE) for _ in range(3)]
     page = _create_page_stub(mocker, actions)
     menu = Menu(page, "Test", ("One", "Two", "Three"), callbacks)
@@ -98,7 +100,9 @@ def test_menu_touch_out_of_bounds_is_ignored_until_valid_action(mocker):
         (MessageSource, "Load message", MESSAGE_SOURCE_LABELS),
     ],
 )
-def test_pages_bind_expected_titles_and_shrincs_labels(mocker, page_cls, expected_title, expected_labels):
+def test_pages_bind_expected_titles_and_shrincs_labels(
+    mocker, page_cls, expected_title, expected_labels
+):
     ctx = mocker.Mock()
     app = mocker.Mock()
     page = page_cls(ctx, app)
@@ -195,7 +199,11 @@ def test_qr_decoder_installs_opencv_shim_and_handles_payloads(mocker):
 
 def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     from shrincs_poc.device_bridge import NativeCBridge
-    from shrincs_poc.export import decode_envelope, encode_animated_ur_parts, format_review_text
+    from shrincs_poc.export import (
+        decode_envelope,
+        encode_animated_ur_parts,
+        format_review_text,
+    )
     from shrincs_poc.simulator import SimulatorApp
 
     # Verify overflow review shows hashes only (decision #9)
@@ -229,13 +237,20 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     app.home = mocker.Mock()
     app.current = app.login
 
-    # 1. Create SHRINCS key -> logs in with stateful BXMSS-8 enabled
+    # 1. Create SHRINCS key -> logs in with stateful BXMSS-8 enabled + cache populated
     assert app.create_key() == 1
     assert app.logged_in is True
     assert app.stateful_allowed is True
     assert len(app.key_seckey) == 82
     assert len(app.key_pubkey) == 48
     assert len(app.key_p521_pub) == 133
+    assert app.key_bxmss8_cache is not None and len(app.key_bxmss8_cache) == 511 * 16
+
+    # 1b. Public key screen -> displays fingerprints, writes SD pubkey files, draws QR
+    assert app.show_public_key() == 0
+    assert (app.sd_dir / "shrincs_pubkey.bin").read_bytes() == app.key_pubkey
+    assert (app.sd_dir / "shrincs_pubkey.json").is_file()
+    app.ctx.display.draw_qr.assert_called()
 
     # 2. Backup raw KEF v20
     assert app.backup_key() == 0
@@ -267,4 +282,34 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     # 6. Restore from KEF backup -> MUST start stateless-only per spec!
     assert app.load_key() == 1
     assert app.stateful_allowed is False
+    assert app.key_p521_pub is not None and len(app.key_p521_pub) == 133
 
+    # 7. Verify signature from Login (no secret key, no in-memory path) loads latest SD .ksh + .msg
+    app.key_seckey = None
+    app.last_exported_envelope_path = None
+    app.last_message_bytes = b""
+    assert app.verify_signature() == 0
+    last_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Verify: VALID" in last_text
+
+
+def test_display_clear_fills_surface_synchronously_without_async_lcd_event(mocker):
+    import threading
+    from shrincs_poc.hardware import Display
+
+    disp = Display.__new__(Display)
+    disp.lock = threading.RLock()
+    disp.surface = mocker.Mock()
+    disp.clear()
+    disp.surface.fill.assert_called_once_with((0, 0, 0))
+
+
+def test_wait_for_button_accepts_any_lcd_touch_and_exits_when_stopped():
+    display = SimpleNamespace(menu_row_bounds=[(100, 150)])
+    controls = MockInput("maixpy_amigo", display=display)
+    # Touch in the header area (outside menu_row_bounds) must still dismiss wait_for_button
+    controls.push_touch(50, 20, (0, 0, 240, 320), (240, 320))
+    assert controls.wait_for_button() == ("touch", None)
+
+    controls.is_running = lambda: False
+    assert controls.wait_for_button() == "back"

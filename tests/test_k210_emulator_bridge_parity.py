@@ -12,7 +12,6 @@ from shrincs_poc.device_bridge import (
     POC_FXMSS_SHAPE_BALANCED,
 )
 
-
 PINNED_REF_PATH = Path("/Users/joaorosa/shrincs-bip/impl/shrincs.py")
 PINNED_REF_SHA256 = "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"
 
@@ -57,7 +56,19 @@ def test_k210_renode_emulator_matches_native_c_and_pinned_ref_byte_for_byte(
     assert emu_kg.p521_pub == nat_kg.p521_pub
     assert emu_kg.fingerprint == nat_kg.fingerprint
     assert emu_kg.bxmss8_cache is not None
+    assert nat_kg.bxmss8_cache == emu_kg.bxmss8_cache
     assert emu_kg.minstret > 0
+
+    # 2b. Pubkey derivation RPCs (SHRINCS + P-521) on K210 RV64 match host C
+    emu_sh_pk = emu.derive_shrincs_pubkey(emu_kg.seckey)
+    nat_sh_pk = native.derive_shrincs_pubkey(nat_kg.seckey)
+    assert emu_sh_pk.pubkey == nat_sh_pk.pubkey == emu_kg.pubkey
+    assert emu_sh_pk.fingerprint == nat_sh_pk.fingerprint
+
+    emu_p5_pk = emu.derive_p521_pubkey(emu_kg.p521_priv)
+    nat_p5_pk = native.derive_p521_pubkey(nat_kg.p521_priv)
+    assert emu_p5_pk.pubkey == nat_p5_pk.pubkey == emu_kg.p521_pub
+    assert emu_p5_pk.fingerprint == nat_p5_pk.fingerprint
 
     # 3. Stateful Store-then-Sign #0 and #1 on K210 SPI3 W25Q128 flash + K210Sha256
     msg = b"exact K210 RV64 circuit execution test"
@@ -94,15 +105,48 @@ def test_k210_renode_emulator_matches_native_c_and_pinned_ref_byte_for_byte(
 
     # Compare byte-for-byte with host native C core!
     nat_s0 = native.sign_shrincs(
-        nat_kg.seckey, msg, ctx=ctx, use_stateful=True, use_flash_store_then_sign=False, state_ctr=0
+        nat_kg.seckey,
+        msg,
+        ctx=ctx,
+        use_stateful=True,
+        use_flash_store_then_sign=False,
+        state_ctr=0,
     )
     assert s0.shrincs_sig == nat_s0.shrincs_sig
 
-    # 4. Verify on K210 RV64
+    # 4. Verify stateful on K210 RV64
     v_ok = emu.verify_shrincs(emu_kg.pubkey, msg, s0.shrincs_sig, ctx=ctx)
     assert v_ok.valid is True
     v_bad = emu.verify_shrincs(emu_kg.pubkey, msg + b"!", s0.shrincs_sig, ctx=ctx)
     assert v_bad.valid is False
+
+    # 4b. Stateless SLH-DSA (5,777 B) sign + verify on K210 RV64 matches pinned ref + host C
+    sl_sig = emu.sign_shrincs(
+        emu_kg.seckey,
+        msg,
+        ctx=ctx,
+        use_stateful=False,
+        use_flash_store_then_sign=False,
+    )
+    assert sl_sig.was_stateful is False
+    assert sl_sig.self_verified is True
+    assert len(sl_sig.shrincs_sig) == 5777
+    assert sl_sig.shrincs_sig[0] == 255
+    assert (
+        ref_shrincs.shrincs_verify(msg, sl_sig.shrincs_sig, ctx, emu_kg.pubkey) is True
+    )
+    nat_sl = native.sign_shrincs(
+        nat_kg.seckey,
+        msg,
+        ctx=ctx,
+        use_stateful=False,
+        use_flash_store_then_sign=False,
+    )
+    assert sl_sig.shrincs_sig == nat_sl.shrincs_sig
+    assert (
+        emu.verify_shrincs(emu_kg.pubkey, msg, sl_sig.shrincs_sig, ctx=ctx).valid
+        is True
+    )
 
     # 5. Hybrid SHRINCS + P-521 (PSBT-like) on K210 RV64 (uses leaf 2 -> commits 3)
     hyb_msg = b"PSBT-like hybrid test payload for SHRINCS + P-521"
@@ -136,7 +180,12 @@ def test_k210_renode_emulator_matches_native_c_and_pinned_ref_byte_for_byte(
     assert h_sig.p521_sig == nat_h.p521_sig
 
     hv = emu.verify_hybrid_p521(
-        emu_kg.pubkey, emu_kg.p521_pub, hyb_msg, h_sig.shrincs_sig, h_sig.p521_sig, ctx=hyb_ctx
+        emu_kg.pubkey,
+        emu_kg.p521_pub,
+        hyb_msg,
+        h_sig.shrincs_sig,
+        h_sig.p521_sig,
+        ctx=hyb_ctx,
     )
     assert hv.valid is True and hv.shrincs_valid is True and hv.p521_valid is True
 

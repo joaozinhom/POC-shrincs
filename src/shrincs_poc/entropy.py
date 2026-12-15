@@ -13,7 +13,6 @@ import hashlib
 import math
 import secrets
 
-
 POOR_VARIANCE_TH = 10
 INSUFFICIENT_VARIANCE_TH = 5
 INSUFFICIENT_SHANNONS_ENTROPY_TH = 3.0
@@ -78,13 +77,18 @@ def pixel_stdev_index(frame_bytes: bytes) -> int:
     return int(rms)
 
 
-def evaluate_frame_entropy(frame_bytes: bytes, source: str = "camera") -> FrameEntropyResult:
+def evaluate_frame_entropy(
+    frame_bytes: bytes, source: str = "camera"
+) -> FrameEntropyResult:
     """Validate frame entropy against Krux thresholds and return its 32-byte SHA-256."""
     n_pixels = len(frame_bytes) // 2
     shannon_bpx = shannon_entropy_bits_per_pixel(frame_bytes)
     stdev_idx = pixel_stdev_index(frame_bytes)
 
-    if shannon_bpx < INSUFFICIENT_SHANNONS_ENTROPY_TH or stdev_idx <= INSUFFICIENT_VARIANCE_TH:
+    if (
+        shannon_bpx < INSUFFICIENT_SHANNONS_ENTROPY_TH
+        or stdev_idx <= INSUFFICIENT_VARIANCE_TH
+    ):
         raise InsufficientEntropyError(
             f"Insufficient frame entropy: shannon={shannon_bpx:.2f} bits/px, stdev={stdev_idx}"
         )
@@ -107,7 +111,9 @@ def evaluate_frame_entropy(frame_bytes: bytes, source: str = "camera") -> FrameE
     )
 
 
-def capture_camera_frame_bytes(camera=None, width: int = 40, height: int = 30) -> tuple[bytes, str]:
+def capture_camera_frame_bytes(
+    camera=None, width: int = 40, height: int = 30
+) -> tuple[bytes, str]:
     """Capture a 16-bit RGB565 frame from Krux camera if active, else CSPRNG simulator sensor."""
     if camera is not None and hasattr(camera, "snapshot"):
         try:

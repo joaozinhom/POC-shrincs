@@ -2,7 +2,7 @@
 
 Standalone research POC scaffold for SHRINCS on K210, using Krux's page/menu interaction pattern. This is not a patch to the full Krux firmware. Existing Bitcoin signing, wallet, address, mnemonic, PSBT, and firmware-update flows are deliberately out of scope.
 
-Status: research POC with host verifier adapter, standalone Python UI simulator, initial C SHRINCS primitives (`src/shrincs_core/`), and an incremental Renode 1.17.1 K210 full-system emulator (`emulator/`). There is still no on-device signer, entropy implementation, key store, state backend, or MaixPy/Krux firmware build here. SHRINCS remains a draft and this project makes no production-security claim.
+Status: research POC with a complete freestanding C99 cryptographic core (`src/shrincs_core/`: full SHRINCS BXMSS-8 stateful + SLH-DSA stateless + verify, experimental NIST P-521 ECDSA+SHA-512, and raw KEF v20), a K210 RV64 RPC firmware (`emulator/firmware/k210_shrincs_rpc/`) running on pinned Renode 1.17.1 (`k210_amigo.repl` with pure C# `K210Sha256`, `K210Aes`, and SPI3 `K210W25qxxFlash` Store-then-Sign state persistence), a host Krux-style UI simulator (`src/shrincs_poc/`, `simulator/`), and a hash-pinned host verifier CLI (`tools/verify_shrincs.py`). There is still no standalone MaixPy/MicroPython native C module or physical K210 firmware build here, and physical K210 silicon timing calibration (WP6) remains `not_measured`. SHRINCS remains a draft with no Bitcoin mainnet consensus rule, and this project makes no production-security claim.
 
 ## Current safety boundary
 
@@ -48,6 +48,10 @@ uv run --no-sync poe test-unit
 uv run --no-sync poe test-emulator-guardrails
 uv run --no-sync poe verify-help
 uv run --no-sync poe emulator-all
+uv run --no-sync poe bench
+uv run --no-sync poe bench-shrincs
+uv run --no-sync poe bench-host
+uv run --no-sync poe bench-k210
 uv run --no-sync poe check-all
 ```
 
@@ -95,9 +99,9 @@ See `emulator/README.md` and `docs/k210-emulator-plan.md` for details.
 Key paths in this repository:
 
 - `emulator/` - Renode K210 full-system emulator (`README.md`, `renode/platforms/k210_soc.repl`, `k210_amigo.repl`, 15 C# peripherals under `renode/peripherals/`, `.resc` scripts, `benchmarks/` WP5/WP6 workloads, schemas & calibration tool, `docs/gap-matrix.md`, `docs/sources-pin.md`, and suites `run_wp0.sh` through `run_wp5.sh`, `run_sha256.sh`, `run_all.sh`).
-- `src/shrincs_core/` - native C primitives `primitives.c` and `primitives.h` (tested both on host via `ctypes` and compiled to RV64 in `emulator/tests/sha256/` and `emulator/benchmarks/workloads/`).
-- `src/shrincs_poc/` - Python UI and simulator package.
-- `tests/` - Krux-style `pytest` unit test suite (109 tests covering native C core, UI pages/hardware/QR, simulator flows, verifier CLI, emulator guardrails, Kboot flash builder, and WP6 calibration).
+- `src/shrincs_core/` - freestanding C99 crypto core (`primitives`, `sha256_sw`, `shrincs`, `p521`, `kef_raw`), compiled both on host (`ctypes` via `NativeCBridge`) and for RV64 bare-metal (`emulator/firmware/k210_shrincs_rpc/`, `emulator/tests/sha256/`, `emulator/benchmarks/workloads/`).
+- `src/shrincs_poc/` - Python UI, simulator, device bridge (`K210EmulatorBridge` + `NativeCBridge`), entropy gating, and SD/animated-UR export package.
+- `tests/` - Krux-style `pytest` suite (128 tests covering native C core, byte-for-byte parity with pinned `impl/shrincs.py` and K210 RV64 Renode RPC, UI pages/hardware/QR, live UART progress and entropy, simulator flows, verifier CLI, emulator guardrails, Kboot flash builder, and WP6 calibration).
 - `docs/k210-emulator-plan.md` - the Portuguese emulator plan (WP0 to WP6).
 - `docs/shrincs-source-audit.md` - the SHRINCS source audit.
 - `docs/implementation-plan.md` - the finalized POC plan, source pins, and locked decisions.

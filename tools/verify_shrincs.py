@@ -9,8 +9,12 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-DEFAULT_REFERENCE = Path(__file__).resolve().parents[1] / "vendor/shrincs-bip/impl/shrincs.py"
-DEFAULT_REFERENCE_SHA256 = "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"
+DEFAULT_REFERENCE = (
+    Path(__file__).resolve().parents[1] / "vendor/shrincs-bip/impl/shrincs.py"
+)
+DEFAULT_REFERENCE_SHA256 = (
+    "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"
+)
 MAX_MESSAGE_BYTES = 1 << 20
 MAX_CONTEXT_BYTES = 255
 MAX_SIGNATURE_BYTES = 5777
@@ -23,10 +27,14 @@ class VerificationInputError(ValueError):
 
 def parse_hex(value, name, exact_length=None, max_length=None):
     if len(value) % 2 or not re.fullmatch(r"[0-9a-fA-F]*", value):
-        raise VerificationInputError("%s must be an even-length hexadecimal string" % name)
+        raise VerificationInputError(
+            "%s must be an even-length hexadecimal string" % name
+        )
     raw = bytes.fromhex(value)
     if exact_length is not None and len(raw) != exact_length:
-        raise VerificationInputError("%s must be exactly %d bytes" % (name, exact_length))
+        raise VerificationInputError(
+            "%s must be exactly %d bytes" % (name, exact_length)
+        )
     if max_length is not None and len(raw) > max_length:
         raise VerificationInputError("%s must be at most %d bytes" % (name, max_length))
     return raw
@@ -70,7 +78,9 @@ def validate_signature_length(signature):
     indicator = signature[0]
     if indicator == 255:
         if len(signature) != 5777:
-            raise VerificationInputError("stateless signature must be exactly 5777 bytes")
+            raise VerificationInputError(
+                "stateless signature must be exactly 5777 bytes"
+            )
         return
 
     leaf_depth = 255 - indicator
@@ -98,9 +108,15 @@ def build_parser():
         description="Verify exact message bytes with a hash-pinned SHRINCS reference."
     )
     parser.add_argument("--message", required=True, help="path to exact message bytes")
-    parser.add_argument("--context-hex", required=True, help="context as hex; empty is allowed")
-    parser.add_argument("--public-key-hex", required=True, help="48-byte public key as hex")
-    parser.add_argument("--signature", required=True, help="path to raw signature bytes")
+    parser.add_argument(
+        "--context-hex", required=True, help="context as hex; empty is allowed"
+    )
+    parser.add_argument(
+        "--public-key-hex", required=True, help="48-byte public key as hex"
+    )
+    parser.add_argument(
+        "--signature", required=True, help="path to raw signature bytes"
+    )
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument("--expected-reference-sha256", default=DEFAULT_REFERENCE_SHA256)
     return parser
@@ -113,8 +129,12 @@ def main(argv=None):
         public_key = parse_hex(args.public_key_hex, "public key", exact_length=48)
         message = read_bounded(args.message, MAX_MESSAGE_BYTES, "message")
         signature = read_bounded(args.signature, MAX_SIGNATURE_BYTES, "signature")
-        module, reference_hash = load_reference(args.reference, args.expected_reference_sha256)
-        valid = verify_inputs(module.shrincs_verify, message, context, public_key, signature)
+        module, reference_hash = load_reference(
+            args.reference, args.expected_reference_sha256
+        )
+        valid = verify_inputs(
+            module.shrincs_verify, message, context, public_key, signature
+        )
     except (OSError, SyntaxError, VerificationInputError, TypeError, ValueError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2

@@ -23,7 +23,6 @@ import tempfile
 import time
 from typing import Callable
 
-
 BACKEND_LOGGER = logging.getLogger("shrincs_poc.backend")
 ProgressCallback = Callable[[int, str, str], None]
 
@@ -38,6 +37,11 @@ OP_NAMES = {
     6: "OP_KEF_ENCRYPT",
     7: "OP_KEF_DECRYPT",
     8: "OP_DERIVE_SEED_HKDF",
+    9: "OP_P521_PUBKEY",
+    10: "OP_SHRINCS_PUBKEY",
+    11: "OP_P521_KEYGEN",
+    12: "OP_P521_SIGN",
+    13: "OP_P521_VERIFY",
 }
 
 
@@ -49,7 +53,9 @@ def configure_backend_logging(level_name: str = "INFO") -> None:
     if not root.handlers:
         handler = logging.StreamHandler(sys.stderr)
         handler.setFormatter(
-            logging.Formatter("[%(asctime)s] [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S")
+            logging.Formatter(
+                "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S"
+            )
         )
         root.addHandler(handler)
     else:
@@ -106,6 +112,21 @@ def compute_stage_percent(op: int, stage: str, done: int, total: int) -> int:
         OP_DERIVE_SEED_HKDF: {
             "HKDF": (10, 98),
         },
+        OP_P521_PUBKEY: {
+            "P521_PUBKEY": (10, 98),
+        },
+        OP_SHRINCS_PUBKEY: {
+            "SHRINCS_PUBKEY": (10, 98),
+        },
+        OP_P521_KEYGEN: {
+            "P521_KEYGEN": (10, 98),
+        },
+        OP_P521_SIGN: {
+            "P521_SIGN": (10, 98),
+        },
+        OP_P521_VERIFY: {
+            "VERIFY_P521": (10, 98),
+        },
     }
     lo, hi = ranges.get(op, {}).get(stage, (10, 95))
     return int(round(lo + (hi - lo) * frac))
@@ -133,6 +154,13 @@ OP_VERIFY_HYBRID = 5
 OP_KEF_ENCRYPT = 6
 OP_KEF_DECRYPT = 7
 OP_DERIVE_SEED_HKDF = 8
+OP_P521_PUBKEY = 9
+OP_SHRINCS_PUBKEY = 10
+OP_P521_KEYGEN = 11
+OP_P521_SIGN = 12
+OP_P521_VERIFY = 13
+
+KEYGEN_FLAG_PURE_SHRINCS = 1 << 0
 
 SIGN_FLAG_USE_STATE_CTR = 1 << 0
 SIGN_FLAG_FLASH_STORE_SIGN = 1 << 1
@@ -200,6 +228,33 @@ class SeedResult:
     sha256_stats: str = ""
 
 
+@dataclass
+class PubkeyResult:
+    pubkey: bytes
+    fingerprint: bytes
+    backend: str
+    minstret: int = 0
+    sha256_stats: str = ""
+
+
+@dataclass
+class P521KeygenResult:
+    p521_priv: bytes
+    p521_pub: bytes
+    fingerprint: bytes
+    backend: str
+    minstret: int = 0
+    sha256_stats: str = ""
+
+
+@dataclass
+class P521SignResult:
+    p521_sig: bytes
+    backend: str
+    minstret: int = 0
+    sha256_stats: str = ""
+
+
 class DeviceBridgeError(RuntimeError):
     pass
 
@@ -257,7 +312,9 @@ class K210EmulatorBridge:
         if progress_cb is not None:
             progress_cb(2, "BOOT_K210", f"Starting {op_name} on K210 RV64...")
 
-        req_blob = struct.pack("<IIII", RPC_REQ_MAGIC, op, flags, len(payload)) + payload
+        req_blob = (
+            struct.pack("<IIII", RPC_REQ_MAGIC, op, flags, len(payload)) + payload
+        )
 
         with tempfile.TemporaryDirectory(prefix="k210_rpc_") as tmp:
             tmp_dir = Path(tmp)
@@ -343,7 +400,9 @@ class K210EmulatorBridge:
             if magic != RPC_RESP_MAGIC:
                 raise DeviceBridgeError(f"Bad K210 response magic: 0x{magic:08X}")
 
-            sha_m = re.search(r"resets=\d+ starts=\d+ compressions=\d+ fifo_writes=\d+", output)
+            sha_m = re.search(
+                r"resets=\d+ starts=\d+ compressions=\d+ fifo_writes=\d+", output
+            )
             aes_m = re.search(r"ops=\d+ blocks=\d+", output)
             sha_stats = sha_m.group(0) if sha_m else ""
             aes_stats = aes_m.group(0) if aes_m else ""
@@ -361,7 +420,14 @@ class K210EmulatorBridge:
             if progress_cb is not None:
                 progress_cb(100, "DONE", f"{minstret} inst ({elapsed:.1f}s)")
 
-            return status, minstret, (aux0, aux1, aux2, aux3), raw_resp[36 : 36 + out_len], sha_stats, aes_stats
+            return (
+                status,
+                minstret,
+                (aux0, aux1, aux2, aux3),
+                raw_resp[36 : 36 + out_len],
+                sha_stats,
+                aes_stats,
+            )
 
     def derive_seed_hkdf(
         self,
@@ -371,7 +437,9 @@ class K210EmulatorBridge:
         progress_cb: ProgressCallback | None = None,
     ) -> SeedResult:
         ikm = b"".join(frame_digests)
-        payload = struct.pack("<III", len(ikm), len(info), len(salt)) + ikm + info + salt
+        payload = (
+            struct.pack("<III", len(ikm), len(info), len(salt)) + ikm + info + salt
+        )
         status, minstret, _, out, sha_stats, _ = self._call_rpc(
             OP_DERIVE_SEED_HKDF,
             payload,
@@ -380,7 +448,9 @@ class K210EmulatorBridge:
             progress_cb=progress_cb,
         )
         if status != 0 or len(out) != 80:
-            raise DeviceBridgeError(f"K210 HKDF seed derivation failed: status={status}")
+            raise DeviceBridgeError(
+                f"K210 HKDF seed derivation failed: status={status}"
+            )
         return SeedResult(
             seed=out[:48],
             fingerprint=out[48:80],
@@ -395,16 +465,19 @@ class K210EmulatorBridge:
         tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
+        include_p521: bool = True,
     ) -> KeygenResult:
         if len(seed) != 48:
             raise ValueError("SHRINCS seed must be exactly 48 bytes")
         payload = seed + bytes([tree_shape, tree_depth])
+        flags = 0 if include_p521 else KEYGEN_FLAG_PURE_SHRINCS
         status, minstret, aux, out, sha_stats, _ = self._call_rpc(
             OP_KEYGEN,
             payload,
+            flags=flags,
             resp_dump_bytes=12288,
             virtual_run="00:00:20",
-            persist_flash=True,
+            persist_flash=include_p521,
             progress_cb=progress_cb,
         )
         if status != 0:
@@ -413,13 +486,28 @@ class K210EmulatorBridge:
         return KeygenResult(
             seckey=out[0:82],
             pubkey=out[82:130],
-            p521_priv=out[130:196],
-            p521_pub=out[196:329],
+            p521_priv=out[130:196] if include_p521 else b"",
+            p521_pub=out[196:329] if include_p521 else b"",
             fingerprint=out[329:361],
             bxmss8_cache=cache,
             backend=self.backend_name,
             minstret=minstret,
             sha256_stats=sha_stats,
+        )
+
+    def keygen_shrincs_only(
+        self,
+        seed: bytes,
+        tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
+        tree_depth: int = POC_FXMSS_DEPTH,
+        progress_cb: ProgressCallback | None = None,
+    ) -> KeygenResult:
+        return self.keygen(
+            seed,
+            tree_shape=tree_shape,
+            tree_depth=tree_depth,
+            progress_cb=progress_cb,
+            include_p521=False,
         )
 
     def _sign_common(
@@ -460,7 +548,11 @@ class K210EmulatorBridge:
             + (bxmss8_cache if (flags & SIGN_FLAG_HAS_BXMSS8_CACHE) else b"")
         )
         # Stateless SLH-DSA takes ~25-35 virtual seconds; cached stateful <0.2s
-        vtime = "00:00:05" if (use_stateful and (flags & SIGN_FLAG_HAS_BXMSS8_CACHE)) else "00:00:45"
+        vtime = (
+            "00:00:05"
+            if (use_stateful and (flags & SIGN_FLAG_HAS_BXMSS8_CACHE))
+            else "00:00:45"
+        )
         status, minstret, aux, out, sha_stats, _ = self._call_rpc(
             op,
             payload,
@@ -613,6 +705,136 @@ class K210EmulatorBridge:
             sha256_stats=sha_stats,
         )
 
+    def derive_p521_pubkey(
+        self,
+        p521_priv: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> PubkeyResult:
+        if len(p521_priv) != 66:
+            raise ValueError("P-521 private scalar must be exactly 66 bytes")
+        status, minstret, _, out, sha_stats, _ = self._call_rpc(
+            OP_P521_PUBKEY,
+            p521_priv,
+            resp_dump_bytes=256,
+            virtual_run="00:00:04",
+            progress_cb=progress_cb,
+        )
+        if status != 0 or len(out) != 165:
+            raise DeviceBridgeError(
+                f"K210 P-521 pubkey derivation failed: status={status}"
+            )
+        return PubkeyResult(
+            pubkey=out[:133],
+            fingerprint=out[133:165],
+            backend=self.backend_name,
+            minstret=minstret,
+            sha256_stats=sha_stats,
+        )
+
+    def derive_shrincs_pubkey(
+        self,
+        seckey: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> PubkeyResult:
+        if len(seckey) != 82:
+            raise ValueError("SHRINCS secret key must be exactly 82 bytes")
+        status, minstret, _, out, sha_stats, _ = self._call_rpc(
+            OP_SHRINCS_PUBKEY,
+            seckey,
+            resp_dump_bytes=256,
+            virtual_run="00:00:01",
+            progress_cb=progress_cb,
+        )
+        if status != 0 or len(out) != 80:
+            raise DeviceBridgeError(
+                f"K210 SHRINCS pubkey derivation failed: status={status}"
+            )
+        return PubkeyResult(
+            pubkey=out[:48],
+            fingerprint=out[48:80],
+            backend=self.backend_name,
+            minstret=minstret,
+            sha256_stats=sha_stats,
+        )
+
+    def p521_keygen(
+        self,
+        seed: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> P521KeygenResult:
+        if len(seed) != 48:
+            raise ValueError("seed must be exactly 48 bytes")
+        status, minstret, _, out, sha_stats, _ = self._call_rpc(
+            OP_P521_KEYGEN,
+            seed,
+            resp_dump_bytes=512,
+            virtual_run="00:00:04",
+            progress_cb=progress_cb,
+        )
+        if status != 0 or len(out) != 231:
+            raise DeviceBridgeError(f"K210 P-521 keygen failed: status={status}")
+        return P521KeygenResult(
+            p521_priv=out[:66],
+            p521_pub=out[66:199],
+            fingerprint=out[199:231],
+            backend=self.backend_name,
+            minstret=minstret,
+            sha256_stats=sha_stats,
+        )
+
+    def p521_sign(
+        self,
+        p521_priv: bytes,
+        message: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> P521SignResult:
+        if len(p521_priv) != 66:
+            raise ValueError("P-521 private scalar must be exactly 66 bytes")
+        payload = p521_priv + struct.pack("<I", len(message)) + message
+        status, minstret, _, out, sha_stats, _ = self._call_rpc(
+            OP_P521_SIGN,
+            payload,
+            resp_dump_bytes=256,
+            virtual_run="00:00:06",
+            progress_cb=progress_cb,
+        )
+        if status != 0 or len(out) != 132:
+            raise DeviceBridgeError(f"K210 P-521 sign failed: status={status}")
+        return P521SignResult(
+            p521_sig=out[:132],
+            backend=self.backend_name,
+            minstret=minstret,
+            sha256_stats=sha_stats,
+        )
+
+    def p521_verify(
+        self,
+        p521_pub: bytes,
+        message: bytes,
+        p521_sig: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> VerifyResult:
+        if len(p521_pub) != 133 or len(p521_sig) != 132:
+            raise ValueError("P-521 pubkey must be 133B and signature 132B")
+        payload = p521_pub + p521_sig + struct.pack("<I", len(message)) + message
+        status, minstret, aux, _, sha_stats, _ = self._call_rpc(
+            OP_P521_VERIFY,
+            payload,
+            resp_dump_bytes=256,
+            virtual_run="00:00:06",
+            progress_cb=progress_cb,
+        )
+        if status != 0:
+            raise DeviceBridgeError(f"K210 P-521 verify failed: status={status}")
+        return VerifyResult(
+            valid=bool(aux[0]),
+            shrincs_valid=False,
+            p521_valid=bool(aux[0]),
+            backend=self.backend_name,
+            minstret=minstret,
+            sha256_stats=sha_stats,
+        )
+
     def kef_encrypt(
         self,
         plaintext: bytes,
@@ -682,6 +904,23 @@ class K210EmulatorBridge:
         )
 
 
+class _HashBackendC(ctypes.Structure):
+    _fields_ = [
+        ("user_ctx", ctypes.c_void_p),
+        ("hash_one_shot", ctypes.c_void_p),
+        ("hash_chunks", ctypes.c_void_p),
+    ]
+
+
+class _Bxmss8CacheC(ctypes.Structure):
+    _fields_ = [
+        ("valid", ctypes.c_uint8),
+        ("pk_seed", ctypes.c_uint8 * 16),
+        ("sf_root", ctypes.c_uint8 * 16),
+        ("nodes", ctypes.c_uint8 * BXMSS8_CACHE_BYTES),
+    ]
+
+
 class NativeCBridge:
     """Host C bridge compiling the identical src/shrincs_core/*.c via ctypes."""
 
@@ -725,8 +964,43 @@ class NativeCBridge:
         subprocess.run(cmd, check=True, capture_output=True, text=True)
         lib = ctypes.CDLL(str(lib_path))
 
+        lib.shrincs_hash_backend_sw_init.argtypes = [ctypes.POINTER(_HashBackendC)]
+        lib.shrincs_hash_backend_sw_init.restype = None
+
+        lib.shrincs_keygen.argtypes = [
+            ctypes.POINTER(_HashBackendC),
+            ctypes.c_char_p,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_Bxmss8CacheC),
+        ]
+        lib.shrincs_keygen.restype = ctypes.c_int
+
+        lib.shrincs_sign.argtypes = [
+            ctypes.POINTER(_HashBackendC),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_char_p,
+            ctypes.POINTER(_Bxmss8CacheC),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.shrincs_sign.restype = ctypes.c_int
+
         lib.shrincs_sw_keygen.argtypes = [
-            ctypes.c_char_p, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_char_p, ctypes.c_char_p
+            ctypes.c_char_p,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
         ]
         lib.shrincs_sw_keygen.restype = ctypes.c_int
 
@@ -734,38 +1008,83 @@ class NativeCBridge:
         lib.shrincs_pubkey_from_seckey.restype = ctypes.c_int
 
         lib.shrincs_sw_sign.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_char_p, ctypes.c_int, ctypes.c_uint64, ctypes.c_char_p,
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
         ]
         lib.shrincs_sw_sign.restype = ctypes.c_int
 
         lib.shrincs_sw_verify.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
         ]
         lib.shrincs_sw_verify.restype = ctypes.c_int
 
-        lib.p521_keygen_from_seed.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+        lib.p521_pubkey_from_priv.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        lib.p521_pubkey_from_priv.restype = ctypes.c_int
+
+        lib.p521_keygen_from_seed.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+        ]
         lib.p521_keygen_from_seed.restype = ctypes.c_int
 
-        lib.p521_sign.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+        lib.p521_sign.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+        ]
         lib.p521_sign.restype = ctypes.c_int
 
-        lib.p521_verify.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+        lib.p521_verify.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+        ]
         lib.p521_verify.restype = ctypes.c_int
 
         lib.kef_v20_sw_encrypt.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_uint32, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
         ]
         lib.kef_v20_sw_encrypt.restype = ctypes.c_int
 
         lib.kef_v20_sw_decrypt.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
-            ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
-            ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
         ]
         lib.kef_v20_sw_decrypt.restype = ctypes.c_int
 
@@ -791,7 +1110,108 @@ class NativeCBridge:
         seed = (t1 + t2)[:48]
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
-        return SeedResult(seed=seed, fingerprint=hashlib.sha256(seed).digest(), backend=self.backend_name)
+        return SeedResult(
+            seed=seed,
+            fingerprint=hashlib.sha256(seed).digest(),
+            backend=self.backend_name,
+        )
+
+    def derive_p521_pubkey(
+        self,
+        p521_priv: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> PubkeyResult:
+        if len(p521_priv) != 66:
+            raise ValueError("P-521 private scalar must be exactly 66 bytes")
+        if progress_cb is not None:
+            progress_cb(20, "P521_PUBKEY", "native C")
+        pub = ctypes.create_string_buffer(133)
+        if self._lib.p521_pubkey_from_priv(p521_priv, pub) != 0:
+            raise ValueError("Invalid P-521 private key")
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
+        return PubkeyResult(
+            pubkey=pub.raw,
+            fingerprint=hashlib.sha256(pub.raw).digest(),
+            backend=self.backend_name,
+        )
+
+    def derive_shrincs_pubkey(
+        self,
+        seckey: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> PubkeyResult:
+        if len(seckey) != 82:
+            raise ValueError("SHRINCS secret key must be exactly 82 bytes")
+        if progress_cb is not None:
+            progress_cb(20, "SHRINCS_PUBKEY", "native C")
+        pk = ctypes.create_string_buffer(48)
+        if self._lib.shrincs_pubkey_from_seckey(seckey, pk) != 0:
+            raise ValueError("Invalid SHRINCS secret key")
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
+        return PubkeyResult(
+            pubkey=pk.raw,
+            fingerprint=hashlib.sha256(pk.raw).digest(),
+            backend=self.backend_name,
+        )
+
+    def p521_keygen(
+        self,
+        seed: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> P521KeygenResult:
+        if len(seed) != 48:
+            raise ValueError("seed must be exactly 48 bytes")
+        if progress_cb is not None:
+            progress_cb(20, "P521_KEYGEN", "native C")
+        p_priv = ctypes.create_string_buffer(66)
+        p_pub = ctypes.create_string_buffer(133)
+        if self._lib.p521_keygen_from_seed(seed, p_priv, p_pub) != 0:
+            raise DeviceBridgeError("native C P-521 keygen failed")
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
+        return P521KeygenResult(
+            p521_priv=p_priv.raw,
+            p521_pub=p_pub.raw,
+            fingerprint=hashlib.sha256(p_pub.raw).digest(),
+            backend=self.backend_name,
+        )
+
+    def p521_sign(
+        self,
+        p521_priv: bytes,
+        message: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> P521SignResult:
+        if len(p521_priv) != 66:
+            raise ValueError("P-521 private scalar must be exactly 66 bytes")
+        if progress_cb is not None:
+            progress_cb(20, "P521_SIGN", "native C")
+        sig = ctypes.create_string_buffer(132)
+        if self._lib.p521_sign(p521_priv, message, len(message), sig) != 0:
+            raise DeviceBridgeError("native C P-521 sign failed")
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
+        return P521SignResult(p521_sig=sig.raw, backend=self.backend_name)
+
+    def p521_verify(
+        self,
+        p521_pub: bytes,
+        message: bytes,
+        p521_sig: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> VerifyResult:
+        if len(p521_pub) != 133 or len(p521_sig) != 132:
+            raise ValueError("P-521 pubkey must be 133B and signature 132B")
+        if progress_cb is not None:
+            progress_cb(50, "VERIFY_P521", "native C")
+        v = self._lib.p521_verify(p521_pub, message, len(message), p521_sig) == 1
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
+        return VerifyResult(
+            valid=v, shrincs_valid=False, p521_valid=v, backend=self.backend_name
+        )
 
     def keygen(
         self,
@@ -799,32 +1219,68 @@ class NativeCBridge:
         tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
+        include_p521: bool = True,
     ) -> KeygenResult:
         if progress_cb is not None:
             progress_cb(10, "SL_XMSS", "native C")
+        be = _HashBackendC()
+        self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+        cache_c = _Bxmss8CacheC()
+        use_cache = tree_shape == POC_FXMSS_SHAPE_BALANCED and tree_depth == 8
         sk = ctypes.create_string_buffer(82)
         pk = ctypes.create_string_buffer(48)
-        p_priv = ctypes.create_string_buffer(66)
-        p_pub = ctypes.create_string_buffer(133)
-        rc = self._lib.shrincs_sw_keygen(seed, tree_shape, tree_depth, sk, pk)
+        rc = self._lib.shrincs_keygen(
+            ctypes.byref(be),
+            seed,
+            tree_shape,
+            tree_depth,
+            sk,
+            pk,
+            ctypes.byref(cache_c) if use_cache else None,
+        )
         if rc != 0:
             raise DeviceBridgeError(f"native C keygen failed: {rc}")
-        if progress_cb is not None:
-            progress_cb(85, "P521_KEYGEN", "native C")
-        rc = self._lib.p521_keygen_from_seed(seed, p_priv, p_pub)
-        if rc != 0:
-            raise DeviceBridgeError(f"native C P-521 keygen failed: {rc}")
-        self._flash_counters[pk.raw] = 0
+        p_priv_bytes = b""
+        p_pub_bytes = b""
+        if include_p521:
+            if progress_cb is not None:
+                progress_cb(85, "P521_KEYGEN", "native C")
+            p_priv = ctypes.create_string_buffer(66)
+            p_pub = ctypes.create_string_buffer(133)
+            rc = self._lib.p521_keygen_from_seed(seed, p_priv, p_pub)
+            if rc != 0:
+                raise DeviceBridgeError(f"native C P-521 keygen failed: {rc}")
+            p_priv_bytes = p_priv.raw
+            p_pub_bytes = p_pub.raw
+            self._flash_counters[pk.raw] = 0
+        cache_bytes = (
+            bytes(cache_c.nodes) if (use_cache and cache_c.valid == 1) else None
+        )
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
         return KeygenResult(
             seckey=sk.raw,
             pubkey=pk.raw,
-            p521_priv=p_priv.raw,
-            p521_pub=p_pub.raw,
+            p521_priv=p_priv_bytes,
+            p521_pub=p_pub_bytes,
             fingerprint=hashlib.sha256(pk.raw).digest(),
-            bxmss8_cache=None,
+            bxmss8_cache=cache_bytes,
             backend=self.backend_name,
+        )
+
+    def keygen_shrincs_only(
+        self,
+        seed: bytes,
+        tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
+        tree_depth: int = POC_FXMSS_DEPTH,
+        progress_cb: ProgressCallback | None = None,
+    ) -> KeygenResult:
+        return self.keygen(
+            seed,
+            tree_shape=tree_shape,
+            tree_depth=tree_depth,
+            progress_cb=progress_cb,
+            include_p521=False,
         )
 
     def sign_shrincs(
@@ -839,7 +1295,6 @@ class NativeCBridge:
         bxmss8_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
-        del bxmss8_cache
         if progress_cb is not None:
             progress_cb(20, "SIGN", "native C")
         pk = ctypes.create_string_buffer(48)
@@ -856,10 +1311,43 @@ class NativeCBridge:
                 self._flash_counters[pk.raw] = new_ctr
         sig = ctypes.create_string_buffer(5777)
         sig_len = ctypes.c_size_t(0)
-        rc = self._lib.shrincs_sw_sign(
-            message, len(message), ctx, len(ctx), seckey,
-            1 if eff_use else 0, eff_ctr, opt_rand, sig, 5777, ctypes.byref(sig_len)
-        )
+        if bxmss8_cache is not None and len(bxmss8_cache) == BXMSS8_CACHE_BYTES:
+            be = _HashBackendC()
+            self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+            cache_c = _Bxmss8CacheC()
+            cache_c.valid = 1
+            ctypes.memmove(cache_c.pk_seed, pk.raw[:16], 16)
+            ctypes.memmove(cache_c.sf_root, pk.raw[32:48], 16)
+            ctypes.memmove(cache_c.nodes, bxmss8_cache, BXMSS8_CACHE_BYTES)
+            rc = self._lib.shrincs_sign(
+                ctypes.byref(be),
+                message,
+                len(message),
+                ctx,
+                len(ctx),
+                seckey,
+                1 if eff_use else 0,
+                eff_ctr,
+                opt_rand,
+                ctypes.byref(cache_c),
+                sig,
+                5777,
+                ctypes.byref(sig_len),
+            )
+        else:
+            rc = self._lib.shrincs_sw_sign(
+                message,
+                len(message),
+                ctx,
+                len(ctx),
+                seckey,
+                1 if eff_use else 0,
+                eff_ctr,
+                opt_rand,
+                sig,
+                5777,
+                ctypes.byref(sig_len),
+            )
         if rc != 0:
             raise DeviceBridgeError(f"native C sign failed: {rc}")
         sig_bytes = sig.raw[: sig_len.value]
@@ -895,8 +1383,15 @@ class NativeCBridge:
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         base = self.sign_shrincs(
-            seckey, message, ctx, use_stateful, use_flash_store_then_sign,
-            state_ctr, opt_rand, bxmss8_cache, progress_cb=progress_cb,
+            seckey,
+            message,
+            ctx,
+            use_stateful,
+            use_flash_store_then_sign,
+            state_ctr,
+            opt_rand,
+            bxmss8_cache,
+            progress_cb=progress_cb,
         )
         if progress_cb is not None:
             progress_cb(85, "P521_SIGN", "native C")
@@ -925,7 +1420,12 @@ class NativeCBridge:
         )
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
-        return VerifyResult(valid=(v == 1), shrincs_valid=(v == 1), p521_valid=None, backend=self.backend_name)
+        return VerifyResult(
+            valid=(v == 1),
+            shrincs_valid=(v == 1),
+            p521_valid=None,
+            backend=self.backend_name,
+        )
 
     def verify_hybrid_p521(
         self,
@@ -939,15 +1439,29 @@ class NativeCBridge:
     ) -> VerifyResult:
         if progress_cb is not None:
             progress_cb(40, "VERIFY_SHRINCS", "native C")
-        v1 = self._lib.shrincs_sw_verify(
-            message, len(message), shrincs_sig, len(shrincs_sig), ctx, len(ctx), pubkey
-        ) == 1
+        v1 = (
+            self._lib.shrincs_sw_verify(
+                message,
+                len(message),
+                shrincs_sig,
+                len(shrincs_sig),
+                ctx,
+                len(ctx),
+                pubkey,
+            )
+            == 1
+        )
         if progress_cb is not None:
             progress_cb(80, "VERIFY_P521", "native C")
         v2 = self._lib.p521_verify(p521_pub, message, len(message), p521_sig) == 1
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
-        return VerifyResult(valid=(v1 and v2), shrincs_valid=v1, p521_valid=v2, backend=self.backend_name)
+        return VerifyResult(
+            valid=(v1 and v2),
+            shrincs_valid=v1,
+            p521_valid=v2,
+            backend=self.backend_name,
+        )
 
     def kef_encrypt(
         self,
@@ -963,8 +1477,17 @@ class NativeCBridge:
         out = ctypes.create_string_buffer(len(plaintext) + 32)
         out_len = ctypes.c_size_t(0)
         rc = self._lib.kef_v20_sw_encrypt(
-            password, len(password), salt, len(salt), iterations, iv,
-            plaintext, len(plaintext), out, len(out), ctypes.byref(out_len)
+            password,
+            len(password),
+            salt,
+            len(salt),
+            iterations,
+            iv,
+            plaintext,
+            len(plaintext),
+            out,
+            len(out),
+            ctypes.byref(out_len),
         )
         if rc != 0:
             raise DeviceBridgeError(f"KEF encrypt failed: {rc}")
@@ -989,8 +1512,16 @@ class NativeCBridge:
         out = ctypes.create_string_buffer(len(kef_payload))
         out_len = ctypes.c_size_t(0)
         rc = self._lib.kef_v20_sw_decrypt(
-            password, len(password), salt, len(salt), iterations,
-            kef_payload, len(kef_payload), out, len(out), ctypes.byref(out_len)
+            password,
+            len(password),
+            salt,
+            len(salt),
+            iterations,
+            kef_payload,
+            len(kef_payload),
+            out,
+            len(out),
+            ctypes.byref(out_len),
         )
         if rc == -2:
             raise ValueError("KEF authentication tag mismatch or wrong password")
@@ -999,4 +1530,6 @@ class NativeCBridge:
         pt = out.raw[: out_len.value]
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
-        return KefResult(data=pt, fingerprint=hashlib.sha256(pt).digest(), backend=self.backend_name)
+        return KefResult(
+            data=pt, fingerprint=hashlib.sha256(pt).digest(), backend=self.backend_name
+        )

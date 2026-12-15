@@ -12,7 +12,6 @@ from Crypto.Protocol.KDF import PBKDF2
 from Crypto.PublicKey import ECC
 from Crypto.Signature import DSS
 
-
 ROOT = Path(__file__).resolve().parents[1]
 CORE_DIR = ROOT / "src/shrincs_core"
 PINNED_REF_PATH = Path("/Users/joaorosa/shrincs-bip/impl/shrincs.py")
@@ -85,13 +84,27 @@ def shrincs_lib(tmp_path_factory):
     ]
     lib.shrincs_sw_verify.restype = ctypes.c_int
 
-    lib.p521_keygen_from_seed.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.p521_keygen_from_seed.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+    ]
     lib.p521_keygen_from_seed.restype = ctypes.c_int
 
-    lib.p521_sign.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+    lib.p521_sign.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+    ]
     lib.p521_sign.restype = ctypes.c_int
 
-    lib.p521_verify.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]
+    lib.p521_verify.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+    ]
     lib.p521_verify.restype = ctypes.c_int
 
     lib.kef_v20_sw_encrypt.argtypes = [

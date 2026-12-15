@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import struct
 
-
 ENVELOPE_MAGIC = b"KSH1"
 ENVELOPE_VERSION = 1
 
@@ -151,8 +150,9 @@ def export_to_sd(
     raw_sig: bytes,
     envelope: SignatureEnvelope,
     metadata: dict,
+    message: bytes | None = None,
 ) -> dict[str, Path]:
-    """Write raw signature (.sig), versioned envelope (.ksh), and JSON receipt to SD dir."""
+    """Write raw signature (.sig), versioned envelope (.ksh), optional .msg, and JSON receipt."""
     export_dir.mkdir(parents=True, exist_ok=True)
     env_bytes = encode_envelope(envelope)
     sig_path = export_dir / f"{stem}.sig"
@@ -161,5 +161,38 @@ def export_to_sd(
 
     sig_path.write_bytes(raw_sig)
     env_path.write_bytes(env_bytes)
-    meta_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return {"raw_sig": sig_path, "envelope": env_path, "metadata": meta_path}
+    meta_path.write_text(
+        json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    paths: dict[str, Path] = {
+        "raw_sig": sig_path,
+        "envelope": env_path,
+        "metadata": meta_path,
+    }
+    if message is not None:
+        msg_path = export_dir / f"{stem}.msg"
+        msg_path.write_bytes(message)
+        paths["message"] = msg_path
+    return paths
+
+
+def find_latest_sd_export(export_dir: Path) -> tuple[Path, bytes] | None:
+    """Locate the newest .ksh envelope on SD and its hash-matched message bytes."""
+    if not export_dir.is_dir():
+        return None
+    candidates = sorted(
+        export_dir.glob("*.ksh"),
+        key=lambda p: p.stat().st_mtime_ns,
+        reverse=True,
+    )
+    for env_path in candidates:
+        try:
+            env = decode_envelope(env_path.read_bytes())
+        except ValueError:
+            continue
+        for msg_candidate in (env_path.with_suffix(".msg"), export_dir / "message.txt"):
+            if msg_candidate.is_file():
+                msg_bytes = msg_candidate.read_bytes()
+                if hashlib.sha256(msg_bytes).digest() == env.msg_sha256:
+                    return env_path, msg_bytes
+    return None
