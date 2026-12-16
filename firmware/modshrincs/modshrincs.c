@@ -304,8 +304,8 @@ STATIC mp_obj_t mod_shrincs_keygen(
     shrincs_memzero(seckey_out, sizeof(seckey_out));
     tuple_items[1] = mp_obj_new_bytes(pubkey_out, sizeof(pubkey_out));
     if (pure) {
-        tuple_items[2] = mp_obj_new_bytes(NULL, 0);
-        tuple_items[3] = mp_obj_new_bytes(NULL, 0);
+        tuple_items[2] = mp_const_empty_bytes;
+        tuple_items[3] = mp_const_empty_bytes;
     } else {
         tuple_items[2] = mp_obj_new_bytes(p521_priv, sizeof(p521_priv));
         shrincs_memzero(p521_priv, sizeof(p521_priv));

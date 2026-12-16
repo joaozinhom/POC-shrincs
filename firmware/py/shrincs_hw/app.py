@@ -179,8 +179,8 @@ class ShrincsBasePage(Page):
         source_menu = Menu(
             self.ctx,
             [
-                ("Verify from SD", lambda: 0),
-                ("Verify QR (ur:bytes)", lambda: 1),
+                ("Verify from SD", lambda: 1),
+                ("Verify QR (ur:bytes)", lambda: 2),
             ],
             back_status=lambda: None,
         )
@@ -190,7 +190,7 @@ class ShrincsBasePage(Page):
 
         env_bytes = None
         msg_bytes = None
-        if choice == 0:
+        if choice == 1:
             if not self.has_sd_card():
                 self.flash_error("SD card not detected")
                 return MENU_CONTINUE
@@ -370,8 +370,8 @@ class ShrincsLoginPage(ShrincsBasePage):
         loc_menu = Menu(
             self.ctx,
             [
-                ("Load KEF from SD", lambda: 0),
-                ("Load KEF from Flash", lambda: 1),
+                ("Load KEF from SD", lambda: 1),
+                ("Load KEF from Flash", lambda: 2),
             ],
             back_status=lambda: None,
         )
@@ -380,7 +380,7 @@ class ShrincsLoginPage(ShrincsBasePage):
             return MENU_CONTINUE
 
         kef_bytes = None
-        if choice == 0:
+        if choice == 1:
             if not self.has_sd_card():
                 self.flash_error("SD card not detected")
                 return MENU_CONTINUE
@@ -492,19 +492,19 @@ class ShrincsHomePage(ShrincsBasePage):
         menu = Menu(
             self.ctx,
             [
-                ("Show QR (ur:bytes)", lambda: 0),
-                ("Save pubkey to SD", lambda: 1),
+                ("Show QR (ur:bytes)", lambda: 1),
+                ("Save pubkey to SD", lambda: 2),
             ],
             back_status=lambda: None,
         )
         _, choice = menu.run_loop()
         if choice is None:
             return MENU_CONTINUE
-        if choice == 0:
+        if choice == 1:
             self._display_ur_bytes(
                 self.session.pubkey, title="FP: %s" % self.session.fp_hex[:12]
             )
-        elif choice == 1:
+        elif choice == 2:
             if not self.has_sd_card():
                 self.flash_error("SD card not detected")
                 return MENU_CONTINUE
@@ -534,8 +534,8 @@ class ShrincsHomePage(ShrincsBasePage):
         dest_menu = Menu(
             self.ctx,
             [
-                ("Save KEF to SD", lambda: 0),
-                ("Save KEF to Flash", lambda: 1),
+                ("Save KEF to SD", lambda: 1),
+                ("Save KEF to Flash", lambda: 2),
             ],
             back_status=lambda: None,
         )
@@ -556,7 +556,7 @@ class ShrincsHomePage(ShrincsBasePage):
             kef_bytes = kef_wrap(
                 KEF_DEFAULT_ID, KEF_VERSION_GCM, KEF_DEFAULT_ITERATIONS, payload
             )
-            if dest == 0:
+            if dest == 1:
                 if not self.has_sd_card():
                     self.flash_error("SD card not detected")
                     return MENU_CONTINUE
@@ -567,8 +567,6 @@ class ShrincsHomePage(ShrincsBasePage):
             else:
                 with open(FLASH_BACKUP_PATH, "wb") as f:
                     f.write(kef_bytes)
-                    if hasattr(f, "flush"):
-                        f.flush()
                 self.flash_success("Saved /flash backup")
         except Exception as e:
             self.flash_error("Backup failed:\n%s" % str(e))
@@ -576,33 +574,33 @@ class ShrincsHomePage(ShrincsBasePage):
 
     def sign_menu(self):
         items = [
-            ("SHRINCS Message", lambda: 0),
+            ("SHRINCS Message", lambda: 1),
             (
                 "SHRINCS + P-521",
-                (lambda: 1) if self.session.has_p521 else None,
+                (lambda: 2) if self.session.has_p521 else None,
             ),
         ]
         submenu = Menu(self.ctx, items, back_status=lambda: None)
         _, mode_idx = submenu.run_loop()
         if mode_idx is None:
             return MENU_CONTINUE
-        return self._sign_flow(hybrid=(mode_idx == 1))
+        return self._sign_flow(hybrid=(mode_idx == 2))
 
     def _acquire_message(self):
         src_menu = Menu(
             self.ctx,
             [
-                ("Scan QR", lambda: 0),
-                ("Load from SD", lambda: 1),
-                ("Type message", lambda: 2),
-                ("Test overflow msg", lambda: 3),
+                ("Scan QR", lambda: 1),
+                ("Load from SD", lambda: 2),
+                ("Type message", lambda: 3),
+                ("Test overflow msg", lambda: 4),
             ],
             back_status=lambda: None,
         )
         _, src = src_menu.run_loop()
         if src is None:
             return None
-        if src == 0:
+        if src == 1:
             qr_data, qr_fmt = QRCodeCapture(self.ctx).qr_capture_loop()
             if qr_data is None:
                 return None
@@ -614,7 +612,7 @@ class ShrincsHomePage(ShrincsBasePage):
             if isinstance(qr_data, bytes):
                 return qr_data
             return qr_data.encode("utf-8")
-        if src == 1:
+        if src == 2:
             if not self.has_sd_card():
                 self.flash_error("SD card not detected")
                 return None
@@ -631,7 +629,7 @@ class ShrincsHomePage(ShrincsBasePage):
             except Exception as e:
                 self.flash_error("Read error: %s" % repr(e))
                 return None
-        if src == 2:
+        if src == 3:
             text = self.capture_from_keypad(
                 "Message to sign",
                 [LETTERS, UPPERCASE_LETTERS, NUM_SPECIAL_1, NUM_SPECIAL_2],
@@ -755,19 +753,19 @@ class ShrincsHomePage(ShrincsBasePage):
             exp_menu = Menu(
                 self.ctx,
                 [
-                    ("Show Animated QR", lambda: 0),
-                    ("Save to SD card", lambda: 1),
-                    ("Done", lambda: 2),
+                    ("Show Animated QR", lambda: 1),
+                    ("Save to SD card", lambda: 2),
+                    ("Done", lambda: 3),
                 ],
                 back_label=None,
             )
             _, choice = exp_menu.run_loop()
-            if choice == 0:
+            if choice == 1:
                 self._display_ur_bytes(
                     env_bytes,
                     title="%s (%dB)" % ("Hybrid" if hybrid else "SHRINCS", len(env_bytes)),
                 )
-            elif choice == 1:
+            elif choice == 2:
                 if not self.has_sd_card():
                     self.flash_error("SD card not detected")
                     continue

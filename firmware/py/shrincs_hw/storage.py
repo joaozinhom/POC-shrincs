@@ -77,8 +77,6 @@ def _write_slot(slot_idx, record, base_dir="/flash"):
     path = _slot_path(base_dir, slot_idx)
     with open(path, "wb") as f:
         f.write(record)
-        if hasattr(f, "flush"):
-            f.flush()
 
 
 def load_state(pubkey, sha256_fn, base_dir="/flash"):
