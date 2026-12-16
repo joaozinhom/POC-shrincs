@@ -1,4 +1,4 @@
-CROSS_PREFIX ?= /Users/joaorosa/.local/xpacks/riscv-none-elf-gcc/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-
+CROSS_PREFIX ?= $(if $(shell command -v riscv64-none-elf-gcc 2>/dev/null),riscv64-none-elf-,$(HOME)/.local/xpacks/riscv-none-elf-gcc/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-)
 CC := $(CROSS_PREFIX)gcc
 OBJDUMP := $(CROSS_PREFIX)objdump
 

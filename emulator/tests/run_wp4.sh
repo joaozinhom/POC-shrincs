@@ -1,12 +1,24 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Build and run the K210 WP4 Kboot-format A/B SPI flash boot & corruption-fallback suite.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || exit 1
 
-RENODE="${RENODE:-/Users/joaorosa/.local/renode/Renode.app/Contents/MacOS/renode}"
-CROSS_PREFIX="${CROSS_PREFIX:-/Users/joaorosa/.local/xpacks/riscv-none-elf-gcc/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-}"
+if [ -z "${RENODE:-}" ]; then
+    if command -v renode >/dev/null 2>&1; then
+        RENODE="$(command -v renode)"
+    else
+        RENODE="$HOME/.local/renode/Renode.app/Contents/MacOS/renode"
+    fi
+fi
+if [ -z "${CROSS_PREFIX:-}" ]; then
+    if command -v riscv64-none-elf-gcc >/dev/null 2>&1; then
+        CROSS_PREFIX="riscv64-none-elf-"
+    else
+        CROSS_PREFIX="$HOME/.local/xpacks/riscv-none-elf-gcc/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-"
+    fi
+fi
 OUT=emulator/tests/out
 mkdir -p "$OUT"
 

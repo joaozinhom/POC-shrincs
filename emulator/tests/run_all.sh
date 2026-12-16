@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Run all K210 emulator test suites (WP0, WP1, SHA-256 + RV64 SHRINCS, WP2, WP3, WP4, WP5/WP6).
 set -euo pipefail
 
