@@ -119,6 +119,41 @@ int shrincs_verify(
     const uint8_t pubkey[SHRINCS_PUBKEY_BYTES]
 );
 
+/*
+ * EXPERIMENTAL (non-normative): Top-layer hypertree pruning keeping only the
+ * leftmost path (layer 4, leaf 0) and replacing all 9 right-sibling subtrees
+ * with deterministic PRF surrogates derived from sk_seed. Signatures remain
+ * 100% compatible with unmodified shrincs_verify().
+ */
+#define SHRINCS_EXP_PRUNE_TOP1_MAX_GRIND 65536u
+
+int shrincs_keygen_exp_pruned_top1(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t seed[SHRINCS_SEED_BYTES],
+    uint8_t tree_shape,
+    uint8_t tree_depth,
+    uint8_t seckey_out[SHRINCS_SECKEY_BYTES],
+    uint8_t pubkey_out[SHRINCS_PUBKEY_BYTES],
+    shrincs_bxmss8_cache_t *optional_cache
+);
+
+int shrincs_sign_exp_pruned_top1(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t *message,
+    size_t message_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    const uint8_t seckey[SHRINCS_SECKEY_BYTES],
+    int use_state_ctr,
+    uint64_t state_ctr,
+    const uint8_t *opt_rand_16,
+    const shrincs_bxmss8_cache_t *optional_cache,
+    uint8_t *sig_out,
+    size_t sig_out_cap,
+    size_t *sig_len_out,
+    uint32_t *grind_trials_out
+);
+
 /* Convenience host C entrypoints using built-in software SHA-256 (for ctypes). */
 int shrincs_sw_keygen(
     const uint8_t seed[SHRINCS_SEED_BYTES],
