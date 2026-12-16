@@ -161,6 +161,8 @@ DEFAULT_STATE_SECTOR = ROOT / "emulator/artifacts/k210_state_sector.bin"
 
 RPC_REQ_ADDR = 0x80400000
 RPC_RESP_ADDR = 0x80420000
+RPC_MAX_REQ_BYTES = 131072
+RPC_MAX_RESP_BYTES = 131072
 RPC_REQ_MAGIC = 0x4B525558
 RPC_RESP_MAGIC = 0x4B525852
 STATE_FLASH_ADDR = 0x00700000
@@ -181,6 +183,7 @@ OP_P521_SIGN = 12
 OP_P521_VERIFY = 13
 
 KEYGEN_FLAG_PURE_SHRINCS = 1 << 0
+KEYGEN_FLAG_INIT_FLASH = 1 << 1
 
 SIGN_FLAG_USE_STATE_CTR = 1 << 0
 SIGN_FLAG_FLASH_STORE_SIGN = 1 << 1
@@ -335,6 +338,14 @@ class K210EmulatorBridge:
         req_blob = (
             struct.pack("<IIII", RPC_REQ_MAGIC, op, flags, len(payload)) + payload
         )
+        if len(req_blob) > RPC_MAX_REQ_BYTES:
+            raise ValueError(
+                f"K210 RPC request exceeds {RPC_MAX_REQ_BYTES}-byte SRAM mailbox"
+            )
+        if not 36 <= resp_dump_bytes <= RPC_MAX_RESP_BYTES:
+            raise ValueError(
+                f"K210 RPC resp_dump_bytes must be within 36..{RPC_MAX_RESP_BYTES}"
+            )
 
         with tempfile.TemporaryDirectory(prefix="k210_rpc_") as tmp:
             tmp_dir = Path(tmp)
@@ -414,11 +425,19 @@ class K210EmulatorBridge:
                 )
 
             raw_resp = resp_path.read_bytes()
+            if len(raw_resp) < 36:
+                raise DeviceBridgeError(
+                    f"Truncated K210 RPC response header: {len(raw_resp)} bytes"
+                )
             magic, status, minstret, out_len, aux0, aux1, aux2, aux3 = struct.unpack(
                 "<IiQIIIII", raw_resp[:36]
             )
             if magic != RPC_RESP_MAGIC:
                 raise DeviceBridgeError(f"Bad K210 response magic: 0x{magic:08X}")
+            if len(raw_resp) < 36 + out_len:
+                raise DeviceBridgeError(
+                    f"Truncated K210 RPC response payload: need {36 + out_len} bytes, dumped {len(raw_resp)}"
+                )
 
             sha_m = re.search(
                 r"resets=\d+ starts=\d+ compressions=\d+ fifo_writes=\d+", output
@@ -486,18 +505,24 @@ class K210EmulatorBridge:
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
         include_p521: bool = True,
+        init_flash: bool | None = None,
     ) -> KeygenResult:
         if len(seed) != 48:
             raise ValueError("SHRINCS seed must be exactly 48 bytes")
+        should_init_flash = include_p521 if init_flash is None else bool(init_flash)
         payload = seed + bytes([tree_shape, tree_depth])
-        flags = 0 if include_p521 else KEYGEN_FLAG_PURE_SHRINCS
+        flags = 0
+        if not include_p521:
+            flags |= KEYGEN_FLAG_PURE_SHRINCS
+            if should_init_flash:
+                flags |= KEYGEN_FLAG_INIT_FLASH
         status, minstret, aux, out, sha_stats, _ = self._call_rpc(
             OP_KEYGEN,
             payload,
             flags=flags,
             resp_dump_bytes=12288,
             virtual_run="00:00:20",
-            persist_flash=include_p521,
+            persist_flash=should_init_flash,
             progress_cb=progress_cb,
         )
         if status != 0:
@@ -521,6 +546,7 @@ class K210EmulatorBridge:
         tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
+        init_flash: bool = False,
     ) -> KeygenResult:
         return self.keygen(
             seed,
@@ -528,6 +554,7 @@ class K210EmulatorBridge:
             tree_depth=tree_depth,
             progress_cb=progress_cb,
             include_p521=False,
+            init_flash=init_flash,
         )
 
     def _sign_common(
@@ -545,6 +572,16 @@ class K210EmulatorBridge:
         p521_pub: bytes = b"\x00" * 133,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
+        if len(seckey) != 82:
+            raise ValueError("SHRINCS secret key must be exactly 82 bytes")
+        if len(p521_priv) != 66:
+            raise ValueError("P-521 private scalar must be exactly 66 bytes")
+        if len(p521_pub) != 133:
+            raise ValueError("P-521 public key must be exactly 133 bytes")
+        if opt_rand is not None and len(opt_rand) != 16:
+            raise ValueError("opt_rand must be exactly 16 bytes")
+        if bxmss8_cache is not None and len(bxmss8_cache) != BXMSS8_CACHE_BYTES:
+            raise ValueError(f"bxmss8_cache must be exactly {BXMSS8_CACHE_BYTES} bytes")
         flags = 0
         if use_stateful:
             flags |= SIGN_FLAG_USE_STATE_CTR
@@ -552,7 +589,7 @@ class K210EmulatorBridge:
             flags |= SIGN_FLAG_FLASH_STORE_SIGN
         if opt_rand is not None:
             flags |= SIGN_FLAG_HAS_OPT_RAND
-        if bxmss8_cache is not None and len(bxmss8_cache) == BXMSS8_CACHE_BYTES:
+        if bxmss8_cache is not None:
             flags |= SIGN_FLAG_HAS_BXMSS8_CACHE
 
         opt_bytes = opt_rand if opt_rand is not None else b"\x00" * 16
@@ -567,11 +604,11 @@ class K210EmulatorBridge:
             + message
             + (bxmss8_cache if (flags & SIGN_FLAG_HAS_BXMSS8_CACHE) else b"")
         )
-        # Stateless SLH-DSA takes ~25-35 virtual seconds; cached stateful <0.2s
+        # Stateless SLH-DSA takes ~35-45 virtual seconds; cached stateful <0.2s
         vtime = (
             "00:00:05"
             if (use_stateful and (flags & SIGN_FLAG_HAS_BXMSS8_CACHE))
-            else "00:00:45"
+            else "00:01:00"
         )
         status, minstret, aux, out, sha_stats, _ = self._call_rpc(
             op,
@@ -663,6 +700,8 @@ class K210EmulatorBridge:
         ctx: bytes = b"krux-shrincs-message-v1",
         progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
+        if len(pubkey) != 48:
+            raise ValueError("SHRINCS public key must be exactly 48 bytes")
         payload = (
             pubkey
             + struct.pack("<III", len(ctx), len(message), len(signature))
@@ -698,6 +737,10 @@ class K210EmulatorBridge:
         ctx: bytes = b"krux-shrincs-p521-psbt-v1",
         progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
+        if len(pubkey) != 48:
+            raise ValueError("SHRINCS public key must be exactly 48 bytes")
+        if len(p521_pub) != 133 or len(p521_sig) != 132:
+            raise ValueError("P-521 pubkey must be 133B and signature 132B")
         payload = (
             pubkey
             + p521_pub
@@ -861,9 +904,15 @@ class K210EmulatorBridge:
         password: bytes,
         salt: bytes,
         iv: bytes,
-        iterations: int = 1000,
+        iterations: int = 10000,
         progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
+        if len(iv) != 12:
+            raise ValueError("KEF AES-GCM IV must be exactly 12 bytes")
+        if iterations < 1:
+            raise ValueError("KEF iterations must be >= 1")
+        if len(plaintext) > 4080:
+            raise ValueError("KEF plaintext exceeds 4080-byte K210 RPC limit")
         payload = (
             struct.pack("<IIII", iterations, len(password), len(salt), len(plaintext))
             + iv
@@ -871,11 +920,12 @@ class K210EmulatorBridge:
             + salt
             + plaintext
         )
+        resp_dump = min(RPC_MAX_RESP_BYTES, max(4096, 36 + 32 + len(plaintext) + 80))
         status, minstret, _, out, sha_stats, aes_stats = self._call_rpc(
             OP_KEF_ENCRYPT,
             payload,
-            resp_dump_bytes=4096,
-            virtual_run="00:00:04",
+            resp_dump_bytes=resp_dump,
+            virtual_run="00:00:08",
             progress_cb=progress_cb,
         )
         if status != 0:
@@ -894,20 +944,25 @@ class K210EmulatorBridge:
         kef_payload: bytes,
         password: bytes,
         salt: bytes,
-        iterations: int = 1000,
+        iterations: int = 10000,
         progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
+        if iterations < 1:
+            raise ValueError("KEF iterations must be >= 1")
+        if not 16 <= len(kef_payload) <= 4096:
+            raise ValueError("KEF payload must be between 16 and 4096 bytes")
         payload = (
             struct.pack("<IIII", iterations, len(password), len(salt), len(kef_payload))
             + password
             + salt
             + kef_payload
         )
+        resp_dump = min(RPC_MAX_RESP_BYTES, max(4096, 36 + 32 + len(kef_payload) + 64))
         status, minstret, _, out, sha_stats, aes_stats = self._call_rpc(
             OP_KEF_DECRYPT,
             payload,
-            resp_dump_bytes=4096,
-            virtual_run="00:00:04",
+            resp_dump_bytes=resp_dump,
+            virtual_run="00:00:08",
             progress_cb=progress_cb,
         )
         if status == -2:
@@ -986,6 +1041,19 @@ class NativeCBridge:
 
         lib.shrincs_hash_backend_sw_init.argtypes = [ctypes.POINTER(_HashBackendC)]
         lib.shrincs_hash_backend_sw_init.restype = None
+
+        lib.shrincs_hkdf_sha256.argtypes = [
+            ctypes.POINTER(_HashBackendC),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.shrincs_hkdf_sha256.restype = ctypes.c_int
 
         lib.shrincs_keygen.argtypes = [
             ctypes.POINTER(_HashBackendC),
@@ -1118,16 +1186,26 @@ class NativeCBridge:
         salt: bytes = b"",
         progress_cb: ProgressCallback | None = None,
     ) -> SeedResult:
-        import hmac
-
         if progress_cb is not None:
             progress_cb(10, "HKDF", "native C")
         ikm = b"".join(frame_digests)
-        salt_used = salt if salt else b"\x00" * 32
-        prk = hmac.new(salt_used, ikm, hashlib.sha256).digest()
-        t1 = hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
-        t2 = hmac.new(prk, t1 + info + b"\x02", hashlib.sha256).digest()
-        seed = (t1 + t2)[:48]
+        be = _HashBackendC()
+        self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+        okm = ctypes.create_string_buffer(48)
+        rc = self._lib.shrincs_hkdf_sha256(
+            ctypes.byref(be),
+            salt if salt else None,
+            len(salt),
+            ikm,
+            len(ikm),
+            info if info else None,
+            len(info),
+            okm,
+            48,
+        )
+        if rc != 0:
+            raise DeviceBridgeError(f"native C HKDF seed derivation failed: {rc}")
+        seed = okm.raw
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
         return SeedResult(
@@ -1240,7 +1318,11 @@ class NativeCBridge:
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
         include_p521: bool = True,
+        init_flash: bool | None = None,
     ) -> KeygenResult:
+        if len(seed) != 48:
+            raise ValueError("SHRINCS seed must be exactly 48 bytes")
+        should_init_flash = include_p521 if init_flash is None else bool(init_flash)
         if progress_cb is not None:
             progress_cb(10, "SL_XMSS", "native C")
         be = _HashBackendC()
@@ -1272,6 +1354,7 @@ class NativeCBridge:
                 raise DeviceBridgeError(f"native C P-521 keygen failed: {rc}")
             p_priv_bytes = p_priv.raw
             p_pub_bytes = p_pub.raw
+        if should_init_flash:
             self._flash_counters[pk.raw] = 0
         cache_bytes = (
             bytes(cache_c.nodes) if (use_cache and cache_c.valid == 1) else None
@@ -1294,6 +1377,7 @@ class NativeCBridge:
         tree_shape: int = POC_FXMSS_SHAPE_BALANCED,
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
+        init_flash: bool = False,
     ) -> KeygenResult:
         return self.keygen(
             seed,
@@ -1301,6 +1385,7 @@ class NativeCBridge:
             tree_depth=tree_depth,
             progress_cb=progress_cb,
             include_p521=False,
+            init_flash=init_flash,
         )
 
     def sign_shrincs(
@@ -1315,6 +1400,12 @@ class NativeCBridge:
         bxmss8_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
+        if len(seckey) != 82:
+            raise ValueError("SHRINCS secret key must be exactly 82 bytes")
+        if opt_rand is not None and len(opt_rand) != 16:
+            raise ValueError("opt_rand must be exactly 16 bytes")
+        if bxmss8_cache is not None and len(bxmss8_cache) != BXMSS8_CACHE_BYTES:
+            raise ValueError(f"bxmss8_cache must be exactly {BXMSS8_CACHE_BYTES} bytes")
         if progress_cb is not None:
             progress_cb(20, "SIGN", "native C")
         pk = ctypes.create_string_buffer(48)
@@ -1327,8 +1418,19 @@ class NativeCBridge:
                 eff_use = False
             else:
                 eff_ctr = self._flash_counters[pk.raw]
-                new_ctr = eff_ctr + 1
-                self._flash_counters[pk.raw] = new_ctr
+                tree_shape = seckey[64]
+                tree_depth = seckey[65]
+                max_leaves = (
+                    (1 << tree_depth)
+                    if (tree_shape == POC_FXMSS_SHAPE_BALANCED and tree_depth < 64)
+                    else (tree_depth if tree_shape == 0 else 0)
+                )
+                if tree_depth == 0 or (max_leaves > 0 and eff_ctr >= max_leaves):
+                    eff_use = False
+                    new_ctr = eff_ctr
+                else:
+                    new_ctr = eff_ctr + 1
+                    self._flash_counters[pk.raw] = new_ctr
         sig = ctypes.create_string_buffer(5777)
         sig_len = ctypes.c_size_t(0)
         if bxmss8_cache is not None and len(bxmss8_cache) == BXMSS8_CACHE_BYTES:
@@ -1402,6 +1504,10 @@ class NativeCBridge:
         bxmss8_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
+        if len(p521_priv) != 66:
+            raise ValueError("P-521 private scalar must be exactly 66 bytes")
+        if len(p521_pub) != 133:
+            raise ValueError("P-521 public key must be exactly 133 bytes")
         base = self.sign_shrincs(
             seckey,
             message,
@@ -1433,6 +1539,8 @@ class NativeCBridge:
         ctx: bytes = b"krux-shrincs-message-v1",
         progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
+        if len(pubkey) != 48:
+            raise ValueError("SHRINCS public key must be exactly 48 bytes")
         if progress_cb is not None:
             progress_cb(50, "VERIFY_SHRINCS", "native C")
         v = self._lib.shrincs_sw_verify(
@@ -1457,6 +1565,10 @@ class NativeCBridge:
         ctx: bytes = b"krux-shrincs-p521-psbt-v1",
         progress_cb: ProgressCallback | None = None,
     ) -> VerifyResult:
+        if len(pubkey) != 48:
+            raise ValueError("SHRINCS public key must be exactly 48 bytes")
+        if len(p521_pub) != 133 or len(p521_sig) != 132:
+            raise ValueError("P-521 pubkey must be 133B and signature 132B")
         if progress_cb is not None:
             progress_cb(40, "VERIFY_SHRINCS", "native C")
         v1 = (
@@ -1489,9 +1601,13 @@ class NativeCBridge:
         password: bytes,
         salt: bytes,
         iv: bytes,
-        iterations: int = 1000,
+        iterations: int = 10000,
         progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
+        if len(iv) != 12:
+            raise ValueError("KEF AES-GCM IV must be exactly 12 bytes")
+        if iterations < 1:
+            raise ValueError("KEF iterations must be >= 1")
         if progress_cb is not None:
             progress_cb(30, "KEF_PBKDF2_AES", "native C")
         out = ctypes.create_string_buffer(len(plaintext) + 32)
@@ -1524,9 +1640,13 @@ class NativeCBridge:
         kef_payload: bytes,
         password: bytes,
         salt: bytes,
-        iterations: int = 1000,
+        iterations: int = 10000,
         progress_cb: ProgressCallback | None = None,
     ) -> KefResult:
+        if iterations < 1:
+            raise ValueError("KEF iterations must be >= 1")
+        if len(kef_payload) < 16:
+            raise ValueError("KEF payload must be at least 16 bytes")
         if progress_cb is not None:
             progress_cb(30, "KEF_PBKDF2_AES", "native C")
         out = ctypes.create_string_buffer(len(kef_payload))

@@ -85,6 +85,7 @@ static void sha256_compress(uint32_t state[8], const uint8_t block[64]) {
     state[5] += f;
     state[6] += g;
     state[7] += h;
+    shrincs_memzero(w, sizeof(w));
 }
 
 void shrincs_sha256_sw_init(shrincs_sha256_sw_ctx_t *ctx) {
@@ -349,7 +350,9 @@ int shrincs_hkdf_sha256(
     uint8_t counter = 1;
     shrincs_chunk_t extract_chunk;
 
-    if (backend == NULL || okm == NULL || okm_len == 0 || okm_len > 255u * 32u) {
+    if (backend == NULL || okm == NULL || okm_len == 0 || okm_len > 255u * 32u ||
+        (ikm == NULL && ikm_len > 0) || (info == NULL && info_len > 0) ||
+        (salt == NULL && salt_len > 0)) {
         return -1;
     }
 

@@ -174,6 +174,22 @@ class VerifyCliTests(unittest.TestCase):
                 result.stderr,
             )
 
+    def test_default_reference_honors_shrincs_bip_ref_env_var(self):
+        import os
+
+        old = os.environ.get("SHRINCS_BIP_REF")
+        try:
+            os.environ["SHRINCS_BIP_REF"] = "/tmp/custom_shrincs_ref.py"
+            module = self.load_cli_module()
+            self.assertEqual(
+                module.DEFAULT_REFERENCE, Path("/tmp/custom_shrincs_ref.py")
+            )
+        finally:
+            if old is None:
+                os.environ.pop("SHRINCS_BIP_REF", None)
+            else:
+                os.environ["SHRINCS_BIP_REF"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

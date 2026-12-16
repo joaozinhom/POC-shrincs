@@ -81,6 +81,7 @@ static void aes256_encrypt_block(const uint8_t rk[240], const uint8_t in[16], ui
         for (i = 0; i < 16; i++) s[i] ^= rk[r * 16 + i];
     }
     memcpy(out, s, 16);
+    shrincs_memzero(s, sizeof(s));
 }
 
 static void ghash_mul(uint8_t x[16], const uint8_t y[16]) {
@@ -129,6 +130,11 @@ int kef_aes256_gcm_sw(
     size_t off, i;
     (void)user_ctx;
 
+    if (key == NULL || iv == NULL || tag16_out == NULL ||
+        (len > 0 && (input == NULL || output == NULL))) {
+        return -1;
+    }
+
     aes256_key_expand(key, rk);
     memset(h, 0, 16);
     aes256_encrypt_block(rk, h, h);
@@ -164,6 +170,8 @@ int kef_aes256_gcm_sw(
     for (i = 0; i < 16; i++) tag16_out[i] = (uint8_t)(s[i] ^ s0[i]);
 
     shrincs_memzero(rk, sizeof(rk));
+    shrincs_memzero(h, sizeof(h));
+    shrincs_memzero(s, sizeof(s));
     shrincs_memzero(ks, sizeof(ks));
     shrincs_memzero(s0, sizeof(s0));
     return 0;
@@ -193,6 +201,9 @@ int kef_v20_encrypt_raw(
 
     if (hash_backend == NULL || aes_gcm == NULL || iv == NULL || plaintext == NULL ||
         plaintext_len == 0 || payload_out == NULL || payload_len_out == NULL) {
+        return -1;
+    }
+    if (plaintext_len > ((size_t)-1) - KEF_V20_IV_BYTES - KEF_V20_TAG_BYTES) {
         return -1;
     }
     needed = KEF_V20_IV_BYTES + plaintext_len + KEF_V20_TAG_BYTES;

@@ -20,7 +20,7 @@
         isDarwin = pkgs.stdenv.isDarwin;
         rv64Gcc = pkgs.pkgsCross.riscv64-embedded.buildPackages.gcc;
         rv64Binutils = pkgs.pkgsCross.riscv64-embedded.buildPackages.binutils;
-      in {
+      in assert pkgs.lib.versionAtLeast uv.version "0.13.6"; {
         devShells.default = pkgs.mkShell {
           packages = [
             python

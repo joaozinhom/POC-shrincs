@@ -422,3 +422,107 @@ def test_kef_v20_c_module_matches_krux_pbkdf2_aes256_gcm_byte_for_byte(shrincs_l
         )
         == -2
     )
+
+
+def test_c_uxmss_depth_above_64_matches_pinned_reference_without_shift_ub(
+    shrincs_lib, ref_shrincs
+):
+    seed = hashlib.sha512(b"krux-uxmss-depth65-shift-ub").digest()[:48]
+    shape, depth = 0, 65
+    ref_sk, ref_pk = ref_shrincs.shrincs_keygen(seed, bytes([shape, depth]))
+    rc, c_sk, c_pk = _c_keygen(shrincs_lib, seed, shape, depth)
+    assert rc == 0
+    assert c_sk == ref_sk
+    assert c_pk == ref_pk
+
+    ctx = b"krux-shrincs-message-v1"
+    msg = b"uxmss leaf_depth 65 (level=64 shift regression)"
+    # ctr=64 selects leaf_index=1 at leaf_height=190 (leaf_depth=65), hitting level=64
+    ref_sig = ref_shrincs.shrincs_sign(msg, ctx, ref_sk, 64, None)
+    rc, c_sig = _c_sign(shrincs_lib, msg, ctx, c_sk, 64, None)
+    assert rc == 0
+    assert c_sig == ref_sig
+    assert ref_shrincs.shrincs_verify(msg, c_sig, ctx, ref_pk) is True
+    assert _c_verify(shrincs_lib, msg, c_sig, ctx, c_pk) == 1
+
+
+def test_c_hkdf_and_kef_reject_null_and_size_overflow(shrincs_lib):
+    class _HashBackendC(ctypes.Structure):
+        _fields_ = [
+            ("user_ctx", ctypes.c_void_p),
+            ("hash_one_shot", ctypes.c_void_p),
+            ("hash_chunks", ctypes.c_void_p),
+        ]
+
+    shrincs_lib.shrincs_hash_backend_sw_init.argtypes = [ctypes.POINTER(_HashBackendC)]
+    shrincs_lib.shrincs_hash_backend_sw_init.restype = None
+    shrincs_lib.shrincs_hkdf_sha256.argtypes = [
+        ctypes.POINTER(_HashBackendC),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    shrincs_lib.shrincs_hkdf_sha256.restype = ctypes.c_int
+    shrincs_lib.kef_aes256_gcm_sw.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+    ]
+    shrincs_lib.kef_aes256_gcm_sw.restype = ctypes.c_int
+
+    be = _HashBackendC()
+    shrincs_lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+    okm = ctypes.create_string_buffer(48)
+    assert (
+        shrincs_lib.shrincs_hkdf_sha256(
+            ctypes.byref(be), None, 0, b"ikm", 3, None, 4, okm, 48
+        )
+        == -1
+    )
+    assert (
+        shrincs_lib.shrincs_hkdf_sha256(
+            ctypes.byref(be), None, 4, b"ikm", 3, None, 0, okm, 48
+        )
+        == -1
+    )
+    assert (
+        shrincs_lib.shrincs_hkdf_sha256(
+            ctypes.byref(be), None, 0, None, 3, None, 0, okm, 48
+        )
+        == -1
+    )
+
+    tag = ctypes.create_string_buffer(16)
+    assert (
+        shrincs_lib.kef_aes256_gcm_sw(None, 0, None, bytes(12), b"abc", 3, okm, tag)
+        == -1
+    )
+
+    out_len = ctypes.c_size_t(0)
+    size_max = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
+    assert (
+        shrincs_lib.kef_v20_sw_encrypt(
+            b"pw",
+            2,
+            b"s",
+            1,
+            1,
+            bytes(12),
+            b"a",
+            size_max,
+            okm,
+            48,
+            ctypes.byref(out_len),
+        )
+        == -1
+    )

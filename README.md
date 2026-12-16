@@ -115,7 +115,7 @@ Key paths in this repository:
 - `emulator/` - Renode K210 full-system emulator (`README.md`, `renode/platforms/k210_soc.repl`, `k210_amigo.repl`, 15 C# peripherals under `renode/peripherals/`, `.resc` scripts, `benchmarks/` WP5/WP6 workloads, schemas & calibration tool, `docs/gap-matrix.md`, `docs/sources-pin.md`, and suites `run_wp0.sh` through `run_wp5.sh`, `run_sha256.sh`, `run_all.sh`).
 - `src/shrincs_core/` - freestanding C99 crypto core (`primitives`, `sha256_sw`, `shrincs`, `p521`, `kef_raw`), compiled both on host (`ctypes` via `NativeCBridge`) and for RV64 bare-metal (`emulator/firmware/k210_shrincs_rpc/`, `emulator/tests/sha256/`, `emulator/benchmarks/workloads/`).
 - `src/shrincs_poc/` - Python UI, simulator, device bridge (`K210EmulatorBridge` + `NativeCBridge`), entropy gating, and SD/animated-UR export package.
-- `tests/` - Krux-style `pytest` suite (128 tests covering native C core, byte-for-byte parity with pinned `impl/shrincs.py` and K210 RV64 Renode RPC, UI pages/hardware/QR, live UART progress and entropy, simulator flows, verifier CLI, emulator guardrails, Kboot flash builder, and WP6 calibration).
+- `tests/` - Krux-style `pytest` suite covering native C core, byte-for-byte parity with pinned `impl/shrincs.py` and K210 RV64 Renode RPC, UI pages/hardware/QR, live UART progress and entropy, simulator flows, verifier CLI, emulator guardrails, Kboot flash builder, and WP6 calibration.
 - `docs/k210-emulator-plan.md` - the Portuguese emulator plan (WP0 to WP6).
 - `docs/shrincs-source-audit.md` - the SHRINCS source audit.
 - `docs/implementation-plan.md` - the finalized POC plan, source pins, and locked decisions.

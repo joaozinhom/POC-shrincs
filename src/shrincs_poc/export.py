@@ -13,6 +13,15 @@ MODE_SHRINCS_STATEFUL = 0
 MODE_SHRINCS_STATELESS = 1
 MODE_HYBRID_P521_STATEFUL = 2
 MODE_HYBRID_P521_STATELESS = 3
+VALID_MODES = (
+    MODE_SHRINCS_STATEFUL,
+    MODE_SHRINCS_STATELESS,
+    MODE_HYBRID_P521_STATEFUL,
+    MODE_HYBRID_P521_STATELESS,
+)
+
+KEF_VERSION_GCM = 20
+KEF_MIN_ITERATIONS = 10_000
 
 
 @dataclass
@@ -27,12 +36,16 @@ class SignatureEnvelope:
 
 
 def encode_envelope(env: SignatureEnvelope) -> bytes:
+    if env.mode not in VALID_MODES:
+        raise ValueError(f"Unsupported envelope mode: {env.mode}")
     if len(env.pubkey) != 48:
         raise ValueError("pubkey must be 48 bytes")
     if len(env.ctx) > 255:
         raise ValueError("ctx exceeds 255 bytes")
     if len(env.msg_sha256) != 32:
         raise ValueError("msg_sha256 must be 32 bytes")
+    if len(env.shrincs_sig) > 0xFFFF:
+        raise ValueError("shrincs_sig exceeds 65535 bytes")
     has_p521 = env.mode in (MODE_HYBRID_P521_STATEFUL, MODE_HYBRID_P521_STATELESS)
     parts = [
         ENVELOPE_MAGIC,
@@ -61,28 +74,30 @@ def decode_envelope(raw: bytes) -> SignatureEnvelope:
     version, mode = struct.unpack(">BB", raw[4:6])
     if version != ENVELOPE_VERSION:
         raise ValueError(f"Unsupported envelope version: {version}")
+    if mode not in VALID_MODES:
+        raise ValueError(f"Unsupported envelope mode: {mode}")
+
+    def _take(off: int, n: int) -> tuple[bytes, int]:
+        if off + n > len(raw):
+            raise ValueError("Truncated SHRINCS envelope")
+        return raw[off : off + n], off + n
+
     off = 6
-    pubkey = raw[off : off + 48]
-    off += 48
+    pubkey, off = _take(off, 48)
     has_p521 = mode in (MODE_HYBRID_P521_STATEFUL, MODE_HYBRID_P521_STATELESS)
     p521_pub = None
     if has_p521:
-        p521_pub = raw[off : off + 133]
-        off += 133
-    ctx_len = raw[off]
-    off += 1
-    ctx = raw[off : off + ctx_len]
-    off += ctx_len
-    msg_sha256 = raw[off : off + 32]
-    off += 32
-    sig_len = struct.unpack(">H", raw[off : off + 2])[0]
-    off += 2
-    shrincs_sig = raw[off : off + sig_len]
-    off += sig_len
+        p521_pub, off = _take(off, 133)
+    ctx_len_b, off = _take(off, 1)
+    ctx_len = ctx_len_b[0]
+    ctx, off = _take(off, ctx_len)
+    msg_sha256, off = _take(off, 32)
+    sig_len_b, off = _take(off, 2)
+    sig_len = struct.unpack(">H", sig_len_b)[0]
+    shrincs_sig, off = _take(off, sig_len)
     p521_sig = None
     if has_p521:
-        p521_sig = raw[off : off + 132]
-        off += 132
+        p521_sig, off = _take(off, 132)
     if off != len(raw):
         raise ValueError("Trailing bytes in envelope")
     return SignatureEnvelope(
@@ -94,6 +109,52 @@ def decode_envelope(raw: bytes) -> SignatureEnvelope:
         shrincs_sig=shrincs_sig,
         p521_sig=p521_sig,
     )
+
+
+def kef_v20_wrap(id_bytes: bytes, iterations: int, payload: bytes) -> bytes:
+    """Wrap raw AES-256-GCM KEF v20 payload (iv || ct || tag4) in Krux KEF envelope."""
+    if not isinstance(id_bytes, (bytes, bytearray)) or len(id_bytes) > 252:
+        raise ValueError("KEF ID/salt must be 0..252 bytes")
+    if not isinstance(iterations, int) or iterations < KEF_MIN_ITERATIONS:
+        raise ValueError(f"KEF iterations must be >= {KEF_MIN_ITERATIONS}")
+    if iterations % 10000 == 0:
+        encoded_iters = iterations // 10000
+        if not 1 <= encoded_iters <= 10000:
+            raise ValueError("Invalid KEF iterations")
+    else:
+        if not 10000 < iterations < (1 << 24):
+            raise ValueError("Invalid KEF iterations")
+        encoded_iters = iterations
+    if not isinstance(payload, (bytes, bytearray)) or len(payload) < 16:
+        raise ValueError("KEF v20 payload must contain at least 12B IV + 4B tag")
+    return b"".join(
+        [
+            bytes([len(id_bytes)]),
+            bytes(id_bytes),
+            bytes([KEF_VERSION_GCM]),
+            encoded_iters.to_bytes(3, "big"),
+            bytes(payload),
+        ]
+    )
+
+
+def kef_v20_unwrap(kef_bytes: bytes) -> tuple[bytes, int, int, bytes]:
+    """Unwrap Krux KEF v20 envelope, returning (id_bytes, version, iterations, payload)."""
+    if len(kef_bytes) < 5:
+        raise ValueError("Truncated KEF envelope")
+    len_id = kef_bytes[0]
+    if len_id > 252 or len(kef_bytes) < 5 + len_id + 16:
+        raise ValueError("Invalid or truncated KEF envelope")
+    id_bytes = bytes(kef_bytes[1 : 1 + len_id])
+    version = kef_bytes[1 + len_id]
+    if version != KEF_VERSION_GCM:
+        raise ValueError(f"Unsupported KEF version: {version}")
+    raw_iters = int.from_bytes(kef_bytes[2 + len_id : 5 + len_id], "big")
+    iterations = raw_iters * 10000 if raw_iters <= 10000 else raw_iters
+    if iterations < KEF_MIN_ITERATIONS:
+        raise ValueError("Invalid KEF iterations")
+    payload = bytes(kef_bytes[5 + len_id :])
+    return id_bytes, version, iterations, payload
 
 
 def format_review_text(

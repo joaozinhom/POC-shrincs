@@ -16,7 +16,7 @@ This document records every deliberate simplification, workaround, and unresolve
 
 - **POC choice:** Implement a draft stateful signing path in addition to stateless signing. State is stored on the Krux SD card or internal SPI NOR flash and strictly follows the **Store-then-Sign** rule from `docs/state.md`: the incremented leaf counter (or exhaustion record) is written and committed to storage *before* invoking the cryptographic signing routine. If power is lost before signing finishes, or if the resulting signature/transaction is never broadcast, that leaf is permanently burned and never reused.
 - **Why:** Allows exercising the compact stateful path (660 bytes at BXMSS depth 8) and testing crash/power-loss burn behavior on K210 and in the Renode emulator.
-- **Why not production-ready:** Standard K210 SPI NOR flash and removable SD cards have **no hardware monotonic counter and no secure element**. An attacker (or accidental user backup restore) can clone an SD card or dump/restore SPI flash to roll back the counter and force leaf reuse across two distinct messages, which breaks FXMSS security and allows signature forgery. Production stateful signing requires rollback-resistant storage (secure element, TPM, or hardware monotonic counter) or strict stateless-only operation after any restore.
+- **Why not production-ready:** Standard K210 SPI NOR flash and removable SD cards have **no hardware monotonic counter and no secure element**. An attacker (or accidental user backup restore) can clone an SD card or dump/restore SPI flash to roll back the counter and force leaf reuse across two distinct messages, which breaks FXMSS security and allows signature forgery. In addition, the RPC POC currently uses a single 4 KiB NOR flash sector (`0x00700000`) with sector-erase followed by page-program; a power loss between erase and program leaves the sector erased (falling back safely to stateless-only, never reusing a leaf, but losing remaining stateful budget—production requires dual-sector A/B journaling with CRC/generation counters). Production stateful signing requires rollback-resistant storage (secure element, TPM, or hardware monotonic counter) or strict stateless-only operation after any restore.
 
 ## 3. Fixed FXMSS Structure: BXMSS Depth 8 (256 Leaves)
 
@@ -49,7 +49,7 @@ This document records every deliberate simplification, workaround, and unresolve
 - **POC choice:** Encrypt the raw SHRINCS key material directly with a dedicated **KEF** arbitrary-bytes envelope (separate from Krux's BIP39 `MnemonicStorage`), and show a **final hash fingerprint** on screen so the user can verify they loaded or backed up the right key.
 - **Why:** BIP39 wordlists and checksums are not specified for 48-byte / 82-byte post-quantum SHRINCS keys; forcing BIP39 onto SHRINCS would invent a non-standard mnemonic format with confusing recovery semantics.
 - **Future TODO (visual key fingerprint):** Reuse Krux's Tamper Check visual fingerprint renderer (`FlashHash.hash_to_fingerprint` + `hash_to_random_color` in `krux/pages/flash_tools.py`), which converts a 256-bit SHA-256 hash into a symmetrical 5x5 colored pixelated pattern (plus optional short check words), so users can visually recognize their SHRINCS key at a glance.
-- **Why not production-ready:** KEF protects confidentiality and integrity of a static backup, not stateful counter freshness. Restored KEF backups must always initialize as stateless-only unless paired with verified rollback-resistant state.
+- **Why not production-ready:** KEF protects confidentiality and integrity of a static backup, not stateful counter freshness. Restored KEF backups must always initialize as stateless-only unless paired with verified rollback-resistant state. Moreover, the host simulator currently uses a fixed POC PIN (`DEFAULT_KEF_PIN`) and `10_000` PBKDF2 iterations (Krux's KEF minimum floor) wrapped in Krux's KEF v20 envelope (`len_id || id || 20 || iters || iv || ct || tag4`); production Krux requires user-entered PIN/passphrase and defaults to `100_000` iterations.
 
 ## 8. Screen Overflow Review: Final Hashes Only
 
@@ -68,3 +68,11 @@ This document records every deliberate simplification, workaround, and unresolve
 - **POC choice:** Develop and test RV64 execution, MMIO peripherals, Kboot A/B flash boot, and SHRINCS `minstret`/MMIO counts inside our Renode 1.17.1 K210 emulator (`emulator/`), while blocking wall-clock second claims via `calibrate.py` (`status="uncalibrated_no_hardware_data"`).
 - **Why:** Eliminates repeated physical flash cycles during core development and gives byte-exact, deterministic regression tests.
 - **Why not production-ready:** Renode virtual time is not cycle-accurate K210 RTL, and full unmodified Krux MicroPython firmware boot still requires closing remaining board blocks (`I2C`, touch, `PMU`) plus physical K210 `mcycle` calibration (WP6).
+
+---
+
+## 11. Host Simulator Camera & QR Decoder Approximations
+
+- **POC choice:** On the host pygame simulator, `load_message_camera()` supplies a deterministic stub message instead of live webcam capture, and QR decoding uses OpenCV's `QRCodeDetector` lazily instead of native `zbar`.
+- **Why:** Keeps host simulator startup portable across macOS and NixOS without native `libzbar` runtime crashes or webcam permissions.
+- **Why not production-ready:** OpenCV's `QRCodeDetector.detectAndDecode()` returns UTF-8 strings only and cannot decode raw non-UTF-8 binary QR payloads (though `ur:bytes` ASCII frames work). Physical K210 firmware uses MaixPy's native `k_quirc` detector with live OV2640/GC2145 camera frames.

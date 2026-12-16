@@ -3,14 +3,17 @@
 
 import argparse
 import hashlib
-import importlib.util
+import os
 import re
 import sys
 from pathlib import Path
 from types import ModuleType
 
-DEFAULT_REFERENCE = (
-    Path(__file__).resolve().parents[1] / "vendor/shrincs-bip/impl/shrincs.py"
+DEFAULT_REFERENCE = Path(
+    os.environ.get(
+        "SHRINCS_BIP_REF",
+        Path(__file__).resolve().parents[1] / "vendor/shrincs-bip/impl/shrincs.py",
+    )
 )
 DEFAULT_REFERENCE_SHA256 = (
     "37fd6d8a771bafaf73ab1baf4524ca7d17f482d6e8128be27427c14701e13020"

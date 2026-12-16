@@ -68,6 +68,7 @@ static void sha512_compress(uint64_t s[8], const uint8_t blk[128]) {
     }
     s[0] += a; s[1] += b; s[2] += c; s[3] += d;
     s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+    shrincs_memzero(w, sizeof(w));
 }
 
 static void sha512_init(sha512_ctx_t *ctx) {
@@ -604,10 +605,11 @@ static void hash512_to_u521(u521_t *z, const uint8_t h[64]) {
     fn_reduce_once(z);
 }
 
-static void rfc6979_generate_k(const u521_t *priv, const u521_t *z, u521_t *k_out) {
+static int rfc6979_generate_k(const u521_t *priv, const u521_t *z, u521_t *k_out) {
     uint8_t v[64], key[64], priv_be[66], z_be[66], t[128], cand[66];
     uint8_t b0 = 0x00, b1 = 0x01;
     int attempt;
+    int found = 0;
 
     u521_to_be(priv_be, priv);
     u521_to_be(z_be, z);
@@ -644,6 +646,7 @@ static void rfc6979_generate_k(const u521_t *priv, const u521_t *z, u521_t *k_ou
         }
         u521_from_be(k_out, cand);
         if (!u521_is_zero(k_out) && u521_cmp(k_out, &P521_N) < 0) {
+            found = 1;
             break;
         }
         hmac_sha512(key, 64, v, 64, &b0, 1, NULL, 0, key);
@@ -655,6 +658,11 @@ static void rfc6979_generate_k(const u521_t *priv, const u521_t *z, u521_t *k_ou
     shrincs_memzero(priv_be, sizeof(priv_be));
     shrincs_memzero(t, sizeof(t));
     shrincs_memzero(cand, sizeof(cand));
+    if (!found) {
+        shrincs_memzero(k_out, sizeof(*k_out));
+        return -1;
+    }
+    return 0;
 }
 
 int p521_pubkey_from_priv(
@@ -737,13 +745,18 @@ int p521_sign(
 
     shrincs_sha512(msg, msg_len, digest);
     hash512_to_u521(&z, digest);
-    rfc6979_generate_k(&d, &z, &k);
+    if (rfc6979_generate_k(&d, &z, &k) != 0) {
+        shrincs_memzero(&d, sizeof(d));
+        shrincs_memzero(&k, sizeof(k));
+        return -1;
+    }
 
     pt_set_gen(&g);
     pt_mul(&kg, &g, &k);
     if (!pt_to_affine(&rx, &ry, &kg)) {
         shrincs_memzero(&d, sizeof(d));
         shrincs_memzero(&k, sizeof(k));
+        shrincs_memzero(&kg, sizeof(kg));
         return -1;
     }
     r = rx;
@@ -751,6 +764,7 @@ int p521_sign(
     if (u521_is_zero(&r)) {
         shrincs_memzero(&d, sizeof(d));
         shrincs_memzero(&k, sizeof(k));
+        shrincs_memzero(&kg, sizeof(kg));
         return -1;
     }
 
@@ -761,6 +775,10 @@ int p521_sign(
     if (u521_is_zero(&s)) {
         shrincs_memzero(&d, sizeof(d));
         shrincs_memzero(&k, sizeof(k));
+        shrincs_memzero(&k_inv, sizeof(k_inv));
+        shrincs_memzero(&rd, sizeof(rd));
+        shrincs_memzero(&num, sizeof(num));
+        shrincs_memzero(&kg, sizeof(kg));
         return -1;
     }
 
@@ -770,6 +788,9 @@ int p521_sign(
     shrincs_memzero(&d, sizeof(d));
     shrincs_memzero(&k, sizeof(k));
     shrincs_memzero(&k_inv, sizeof(k_inv));
+    shrincs_memzero(&rd, sizeof(rd));
+    shrincs_memzero(&num, sizeof(num));
+    shrincs_memzero(&kg, sizeof(kg));
     return 0;
 }
 

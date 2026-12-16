@@ -173,8 +173,6 @@ static uint32_t load_le32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static uint8_t chunk_buf[1024];
-
 static int verify_and_load_entry(uint32_t flash_addr, uint32_t cfg_size, uint32_t flags, const char *name)
 {
     uint8_t hdr[5];
@@ -184,24 +182,21 @@ static int verify_and_load_entry(uint32_t flash_addr, uint32_t cfg_size, uint32_
     if ((flags & CFG_APP_FLAG_SIZE) && sz != cfg_size) return 0;
     if (sz == 0u || sz > MAX_APP_FLASH_SIZE) return 0;
 
+    /* Load app into SRAM once before hashing to prevent SPI flash TOCTOU */
+    uint8_t *app_sram = (uint8_t *)(uintptr_t)APP_START_ADDR;
+    flash_read(flash_addr + 5u, app_sram, sz);
+
     if (flags & CFG_APP_FLAG_SHA256) {
         sha_ctx_t ctx;
         hw_sha_init(&ctx, (size_t)sz + 5u);
         hw_sha_update(&ctx, hdr, 5u);
-        uint32_t rem = sz;
-        uint32_t off = flash_addr + 5u;
-        while (rem > 0u) {
-            uint32_t take = rem > sizeof(chunk_buf) ? (uint32_t)sizeof(chunk_buf) : rem;
-            flash_read(off, chunk_buf, take);
-            hw_sha_update(&ctx, chunk_buf, take);
-            off += take;
-            rem -= take;
-        }
+        hw_sha_update(&ctx, app_sram, sz);
         uint8_t got[32], exp[32];
         hw_sha_final(&ctx, got);
         flash_read(flash_addr + 5u + sz, exp, 32u);
         for (int i = 0; i < 32; i++) {
             if (got[i] != exp[i]) {
+                for (uint32_t z = 0; z < sz; z++) app_sram[z] = 0u;
                 uart_puts("WP4 ");
                 uart_puts(name);
                 uart_puts(" SHA FAIL\n");
@@ -214,8 +209,6 @@ static int verify_and_load_entry(uint32_t flash_addr, uint32_t cfg_size, uint32_
     uart_puts(name);
     uart_puts("\n");
 
-    /* Copy verified app binary into SRAM 0x80000000 and jump */
-    flash_read(flash_addr + 5u, (uint8_t *)(uintptr_t)APP_START_ADDR, sz);
     __asm__ volatile ("fence rw, rw\nfence.i\n" ::: "memory");
     void (*entry)(void) = (void (*)(void))(uintptr_t)APP_START_ADDR;
     entry();

@@ -132,6 +132,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
             expectedAadBytes = gbAadNum == 0xFFFFFFFFu ? 0 : (int)(gbAadNum + 1u);
             expectedTextBytes = gbPcNum == 0xFFFFFFFFu ? 0 : (int)(gbPcNum + 1u);
+            targetTextBytes = CipherMode == 2 ? expectedTextBytes : ((expectedTextBytes + 15) / 16) * 16;
+            processedTextBytes = 0;
 
             // Reconstruct key & IV in SDK reverse-word order (aes.c:139-150)
             int keyLen = KeyBytes;
@@ -205,85 +207,80 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private void PushTextWord(uint w)
         {
-            AppendWordLe(textBytes, w);
-            int targetBytes = CipherMode == 2 ? expectedTextBytes : ((expectedTextBytes + 15) / 16) * 16;
-            if (textBytes.Count < targetBytes)
+            if (finished || processedTextBytes >= targetTextBytes)
             {
                 return;
             }
-
-            byte[] input = new byte[targetBytes];
-            for (int i = 0; i < targetBytes; i++) input[i] = textBytes[i];
-
-            byte[] output = new byte[targetBytes];
-            if (CipherMode == 0) // ECB
+            AppendWordLe(textBytes, w);
+            while (processedTextBytes < targetTextBytes)
             {
-                for (int off = 0; off < targetBytes; off += 16)
+                int remaining = targetTextBytes - processedTextBytes;
+                int chunk = Math.Min(16, remaining);
+                if (textBytes.Count < chunk)
                 {
-                    byte[] blk = new byte[16];
-                    Array.Copy(input, off, blk, 0, 16);
-                    byte[] res = new byte[16];
-                    if (IsDecrypt) DecryptBlock(blk, res, roundKeys, rounds);
-                    else EncryptBlock(blk, res, roundKeys, rounds);
-                    Array.Copy(res, 0, output, off, 16);
+                    break;
+                }
+
+                byte[] blk = new byte[chunk];
+                for (int i = 0; i < chunk; i++) blk[i] = textBytes[i];
+                int consume = Math.Min(textBytes.Count, ((chunk + 3) / 4) * 4);
+                textBytes.RemoveRange(0, consume);
+
+                byte[] outBlk = new byte[chunk];
+                if (CipherMode == 0) // ECB
+                {
+                    if (IsDecrypt) DecryptBlock(blk, outBlk, roundKeys, rounds);
+                    else EncryptBlock(blk, outBlk, roundKeys, rounds);
                     blockCount++;
                 }
-            }
-            else if (CipherMode == 1) // CBC
-            {
-                for (int off = 0; off < targetBytes; off += 16)
+                else if (CipherMode == 1) // CBC
                 {
-                    byte[] blk = new byte[16];
-                    Array.Copy(input, off, blk, 0, 16);
-                    byte[] res = new byte[16];
                     if (IsDecrypt)
                     {
-                        DecryptBlock(blk, res, roundKeys, rounds);
-                        Xor16(res, cbcChain);
+                        DecryptBlock(blk, outBlk, roundKeys, rounds);
+                        Xor16(outBlk, cbcChain);
                         Array.Copy(blk, 0, cbcChain, 0, 16);
                     }
                     else
                     {
                         Xor16(blk, cbcChain);
-                        EncryptBlock(blk, res, roundKeys, rounds);
-                        Array.Copy(res, 0, cbcChain, 0, 16);
+                        EncryptBlock(blk, outBlk, roundKeys, rounds);
+                        Array.Copy(outBlk, 0, cbcChain, 0, 16);
                     }
-                    Array.Copy(res, 0, output, off, 16);
                     blockCount++;
                 }
-            }
-            else if (CipherMode == 2) // GCM
-            {
-                for (int off = 0; off < targetBytes; off += 16)
+                else if (CipherMode == 2) // GCM
                 {
-                    int chunk = Math.Min(16, targetBytes - off);
                     byte[] ks = new byte[16];
                     EncryptBlock(gcmCounter, ks, roundKeys, rounds);
                     IncrementCounter32(gcmCounter);
                     for (int k = 0; k < chunk; k++)
                     {
-                        output[off + k] = (byte)(input[off + k] ^ ks[k]);
+                        outBlk[k] = (byte)(blk[k] ^ ks[k]);
                     }
+                    GhashUpdate(gcmS, gcmH, IsDecrypt ? blk : outBlk);
                     blockCount++;
                 }
-                // GHASH is always computed over CIPHERTEXT
-                GhashUpdate(gcmS, gcmH, IsDecrypt ? input : output);
-            }
 
-            // Enqueue output words in 32-bit LE chunks (padded with zero bytes if final partial word)
-            int outWordCount = (targetBytes + 3) / 4;
-            for (int i = 0; i < outWordCount; i++)
-            {
-                uint ow = 0;
-                for (int b = 0; b < 4; b++)
+                int outWordCount = (chunk + 3) / 4;
+                for (int i = 0; i < outWordCount; i++)
                 {
-                    int p = i * 4 + b;
-                    if (p < targetBytes) ow |= (uint)output[p] << (8 * b);
+                    uint ow = 0;
+                    for (int b = 0; b < 4; b++)
+                    {
+                        int p = i * 4 + b;
+                        if (p < chunk) ow |= (uint)outBlk[p] << (8 * b);
+                    }
+                    outWords.Enqueue(ow);
                 }
-                outWords.Enqueue(ow);
+
+                processedTextBytes += chunk;
             }
 
-            FinalizeOperation();
+            if (processedTextBytes >= targetTextBytes)
+            {
+                FinalizeOperation();
+            }
         }
 
         private void FinalizeOperation()
@@ -563,6 +560,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         private int expectedAadBytes;
         private int expectedTextBytes;
+        private int targetTextBytes;
+        private int processedTextBytes;
         private byte[] roundKeys;
         private int rounds;
         private byte[] ivBytes;

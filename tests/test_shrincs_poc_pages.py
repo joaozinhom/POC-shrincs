@@ -313,3 +313,218 @@ def test_wait_for_button_accepts_any_lcd_touch_and_exits_when_stopped():
 
     controls.is_running = lambda: False
     assert controls.wait_for_button() == "back"
+
+
+def test_envelope_validation_rejects_invalid_mode_and_truncation():
+    import hashlib
+    from shrincs_poc.export import (
+        MODE_HYBRID_P521_STATEFUL,
+        MODE_SHRINCS_STATEFUL,
+        SignatureEnvelope,
+        decode_envelope,
+        encode_envelope,
+    )
+
+    msg_hash = hashlib.sha256(b"test").digest()
+    bad_mode = SignatureEnvelope(
+        mode=99,
+        pubkey=b"\x11" * 48,
+        p521_pub=None,
+        ctx=b"ctx",
+        msg_sha256=msg_hash,
+        shrincs_sig=b"\x01" * 10,
+        p521_sig=None,
+    )
+    with pytest.raises(ValueError, match="Unsupported envelope mode"):
+        encode_envelope(bad_mode)
+
+    oversized_sig = SignatureEnvelope(
+        mode=MODE_SHRINCS_STATEFUL,
+        pubkey=b"\x11" * 48,
+        p521_pub=None,
+        ctx=b"ctx",
+        msg_sha256=msg_hash,
+        shrincs_sig=b"\x01" * 65536,
+        p521_sig=None,
+    )
+    with pytest.raises(ValueError, match="65535"):
+        encode_envelope(oversized_sig)
+
+    valid_hyb = SignatureEnvelope(
+        mode=MODE_HYBRID_P521_STATEFUL,
+        pubkey=b"\x11" * 48,
+        p521_pub=b"\x04" + b"\x22" * 132,
+        ctx=b"krux-ctx",
+        msg_sha256=msg_hash,
+        shrincs_sig=b"\xaa" * 660,
+        p521_sig=b"\xbb" * 132,
+    )
+    encoded = encode_envelope(valid_hyb)
+    assert decode_envelope(encoded) == valid_hyb
+
+    # Corrupt mode byte in header -> rejected cleanly
+    corrupt_mode = bytearray(encoded)
+    corrupt_mode[5] = 99
+    with pytest.raises(ValueError, match="Unsupported envelope mode"):
+        decode_envelope(bytes(corrupt_mode))
+
+    # Truncation at every critical boundary must raise ValueError (never IndexError/struct.error)
+    for cut in (0, 10, 90, 187, 195, 225, 230, len(encoded) - 10, len(encoded) - 1):
+        with pytest.raises(ValueError):
+            decode_envelope(encoded[:cut])
+
+
+def test_kef_v20_wrap_and_unwrap_matches_krux_envelope_rules():
+    from shrincs_poc.export import KEF_VERSION_GCM, kef_v20_unwrap, kef_v20_wrap
+
+    payload = b"\x01" * 12 + b"\xab" * 32 + b"\xcd" * 4
+    for iters in (10_000, 100_000, 12_345):
+        wrapped = kef_v20_wrap(b"shrincs-id", iters, payload)
+        id_out, version, iters_out, pay_out = kef_v20_unwrap(wrapped)
+        assert id_out == b"shrincs-id"
+        assert version == KEF_VERSION_GCM
+        assert iters_out == iters
+        assert pay_out == payload
+
+    # Multiples of 10,000 use compact 3-byte encoding (iters // 10000)
+    w100k = kef_v20_wrap(b"id", 100_000, payload)
+    assert int.from_bytes(w100k[4:7], "big") == 10
+
+    with pytest.raises(ValueError, match="iterations"):
+        kef_v20_wrap(b"id", 9_999, payload)
+    with pytest.raises(ValueError, match="payload"):
+        kef_v20_wrap(b"id", 10_000, b"short")
+    with pytest.raises(ValueError, match="Truncated"):
+        kef_v20_unwrap(b"\x01a")
+
+    bad_ver = bytearray(w100k)
+    bad_ver[3] = 15
+    with pytest.raises(ValueError, match="Unsupported KEF version"):
+        kef_v20_unwrap(bytes(bad_ver))
+
+    zero_iters = bytearray(w100k)
+    zero_iters[4:7] = b"\x00\x00\x00"
+    with pytest.raises(ValueError, match="Invalid KEF iterations"):
+        kef_v20_unwrap(bytes(zero_iters))
+
+
+def test_device_bridge_input_validation_and_native_hkdf_uses_c_core(tmp_path):
+    import hashlib
+    import hmac
+    from shrincs_poc.device_bridge import (
+        K210EmulatorBridge,
+        NativeCBridge,
+        POC_FXMSS_SHAPE_BALANCED,
+    )
+
+    nat = NativeCBridge()
+    emu = K210EmulatorBridge(state_sector_path=tmp_path / "flash.bin")
+
+    # NativeCBridge HKDF must match RFC 5869 via C core (empty and non-empty salt)
+    frames = [b"\xaa" * 32, b"\xbb" * 32]
+    for salt in (b"", b"custom-salt"):
+        info = b"krux-test-info"
+        res = nat.derive_seed_hkdf(frames, info=info, salt=salt)
+        salt_eff = salt if salt else b"\x00" * 32
+        prk = hmac.new(salt_eff, b"".join(frames), hashlib.sha256).digest()
+        t1 = hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+        t2 = hmac.new(prk, t1 + info + b"\x02", hashlib.sha256).digest()
+        assert res.seed == (t1 + t2)[:48]
+
+    # Length validations on both bridges before invoking C/RPC
+    for br in (nat, emu):
+        with pytest.raises(ValueError):
+            br.keygen(b"short")
+        with pytest.raises(ValueError):
+            br.sign_shrincs(b"short", b"msg")
+        with pytest.raises(ValueError):
+            br.sign_shrincs(b"\x00" * 82, b"msg", opt_rand=b"short")
+        with pytest.raises(ValueError):
+            br.sign_shrincs(b"\x00" * 82, b"msg", bxmss8_cache=b"short")
+        with pytest.raises(ValueError):
+            br.verify_shrincs(b"short", b"msg", b"\xff" + b"\x00" * 5776)
+        with pytest.raises(ValueError):
+            br.verify_hybrid_p521(
+                b"\x00" * 48, b"short", b"msg", b"\x00" * 10, b"\x00" * 132
+            )
+        with pytest.raises(ValueError):
+            br.kef_encrypt(b"pt", b"pw", b"salt", b"short-iv", iterations=100)
+        with pytest.raises(ValueError):
+            br.kef_decrypt(b"too-short", b"pw", b"salt", iterations=100)
+
+    with pytest.raises(ValueError, match="SRAM mailbox"):
+        emu._call_rpc(1, b"\x00" * 131072)
+
+    # Pure SHRINCS keygen with init_flash=True initializes counter and falls back without wrap
+    seed = bytes(range(48))
+    kg = nat.keygen_shrincs_only(
+        seed, tree_shape=POC_FXMSS_SHAPE_BALANCED, tree_depth=1, init_flash=True
+    )
+    assert kg.p521_priv == b""
+    s0 = nat.sign_shrincs(
+        kg.seckey, b"m0", use_stateful=True, use_flash_store_then_sign=True
+    )
+    s1 = nat.sign_shrincs(
+        kg.seckey, b"m1", use_stateful=True, use_flash_store_then_sign=True
+    )
+    s2 = nat.sign_shrincs(
+        kg.seckey, b"m2", use_stateful=True, use_flash_store_then_sign=True
+    )
+    assert s0.was_stateful is True and s0.used_leaf_ctr == 0 and s0.new_flash_ctr == 1
+    assert s1.was_stateful is True and s1.used_leaf_ctr == 1 and s1.new_flash_ctr == 2
+    assert (
+        s2.was_stateful is False
+        and len(s2.shrincs_sig) == 5777
+        and s2.new_flash_ctr == 2
+    )
+
+
+def test_simulator_stateless_sd_stem_and_verify_hash_mismatch(mocker, tmp_path):
+    from shrincs_poc.device_bridge import NativeCBridge
+    from shrincs_poc.simulator import SimulatorApp
+
+    app = SimulatorApp.__new__(SimulatorApp)
+    app.ctx = mocker.Mock()
+    app.ctx.input.wait_for_button.return_value = "select"
+    app.running = True
+    app.error = None
+    app.logged_in = False
+    app.sd_dir = tmp_path / "sd"
+    app.kef_path = app.sd_dir / "shrincs_key.kef"
+    app.bridge = NativeCBridge()
+    app.key_seckey = None
+    app.key_pubkey = None
+    app.key_p521_priv = None
+    app.key_p521_pub = None
+    app.key_fingerprint = None
+    app.key_bxmss8_cache = None
+    app.stateful_allowed = False
+    app.leaf_counter = 0
+    app._sign_hybrid = False
+    app.last_exported_envelope_path = None
+    app.last_message_bytes = b""
+    app.login = mocker.Mock()
+    app.home = mocker.Mock()
+    app.current = app.login
+
+    assert app.create_key() == 1
+    # Sign leaf 0 stateful first
+    assert app.load_message_sd() == 0
+    leaf0_path = app.last_exported_envelope_path
+    assert leaf0_path is not None and "_leaf0.ksh" in leaf0_path.name
+
+    # Force stateless mode -> must use _sl_<hash8> and NOT overwrite _leaf0.ksh
+    app.stateful_allowed = False
+    assert app.load_message_sd() == 0
+    sl_path = app.last_exported_envelope_path
+    assert sl_path is not None and "_sl_" in sl_path.name
+    assert sl_path != leaf0_path
+    assert leaf0_path.is_file()
+
+    # Tampered in-memory message fails msg_sha256 check before calling backend
+    app.last_message_bytes = b"tampered message bytes"
+    verify_spy = mocker.spy(app.bridge, "verify_shrincs")
+    assert app.verify_signature() == 0
+    verify_spy.assert_not_called()
+    last_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Message SHA-256 mismatch" in last_text

@@ -222,3 +222,52 @@ def test_k210_renode_emulator_matches_native_c_and_pinned_ref_byte_for_byte(
     assert emu_dec.fingerprint == emu_enc.fingerprint
     with pytest.raises(ValueError, match="tag mismatch"):
         emu.kef_decrypt(emu_enc.data, b"wrong-pin", salt, iterations=100)
+
+
+def test_k210_rpc_rejects_malformed_oob_payload_and_supports_pure_shrincs_flash_init(
+    tmp_path,
+):
+    import struct
+    from shrincs_poc.device_bridge import OP_KEF_ENCRYPT, OP_SIGN_SHRINCS
+
+    state_sector = tmp_path / "k210_sec_state.bin"
+    emu = K210EmulatorBridge(state_sector_path=state_sector)
+
+    # 1. Malformed OP_SIGN_SHRINCS with integer-overflow ctx_len must return status=-1 without trapping
+    bad_sign_payload = (
+        b"\x00" * 82
+        + struct.pack("<Q", 0)
+        + b"\x00" * 16
+        + struct.pack("<II", 0xFFFFFF00, 32)
+        + b"\x00" * (66 + 133)
+    )
+    status, _, _, _, _, _ = emu._call_rpc(
+        OP_SIGN_SHRINCS, bad_sign_payload, resp_dump_bytes=256, virtual_run="00:00:01"
+    )
+    assert status == -1
+
+    # 2. Malformed OP_KEF_ENCRYPT with overflowing lengths must return status=-1 without trapping
+    bad_kef_payload = struct.pack("<IIII", 10, 0xFFFFFFF0, 16, 16) + b"\x00" * 12
+    status, _, _, _, _, _ = emu._call_rpc(
+        OP_KEF_ENCRYPT, bad_kef_payload, resp_dump_bytes=256, virtual_run="00:00:01"
+    )
+    assert status == -1
+
+    # 3. Pure SHRINCS keygen with init_flash=True initializes SPI3 flash state sector
+    seed = bytes(range(48))
+    kg = emu.keygen_shrincs_only(
+        seed, tree_shape=POC_FXMSS_SHAPE_BALANCED, tree_depth=1, init_flash=True
+    )
+    assert kg.p521_priv == b""
+    assert len(kg.pubkey) == 48
+
+    s0 = emu.sign_shrincs(
+        kg.seckey,
+        b"pure-shrincs-flash-init-msg",
+        use_stateful=True,
+        use_flash_store_then_sign=True,
+    )
+    assert s0.was_stateful is True
+    assert s0.used_leaf_ctr == 0
+    assert s0.new_flash_ctr == 1
+    assert s0.self_verified is True

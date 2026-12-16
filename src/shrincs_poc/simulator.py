@@ -29,6 +29,8 @@ from .export import (
     export_to_sd,
     find_latest_sd_export,
     format_review_text,
+    kef_v20_unwrap,
+    kef_v20_wrap,
 )
 from .hardware import MockContext
 from .pages import Home, Login, MENU_CONTINUE
@@ -64,7 +66,7 @@ DEFAULT_SD_DIR = POC_ROOT / "emulator/artifacts/sd_export"
 DEFAULT_KEF_PATH = DEFAULT_SD_DIR / "shrincs_key.kef"
 DEFAULT_KEF_PIN = b"krux-poc-pin"
 DEFAULT_KEF_SALT = b"krux-shrincs-kef-v20"
-DEFAULT_KEF_ITERS = 1000
+DEFAULT_KEF_ITERS = 10_000
 CTX_SHRINCS_MSG = b"krux-shrincs-message-v1"
 CTX_HYBRID_P521 = b"krux-shrincs-p521-psbt-v1"
 
@@ -138,6 +140,7 @@ class SimulatorApp:
         self.home = Home(self.ctx, self)
         self.current = self.login
         self.splash_shown = False
+        self.disclaimer_shown = False
         self.shown_error = False
 
     def run(self):
@@ -169,6 +172,15 @@ class SimulatorApp:
                     f"SHRINCS POC\nBackend: {self.bridge.backend_name}"
                 )
                 self.splash_shown = True
+            if not self.disclaimer_shown:
+                self.disclaimer_shown = True
+                if self.sequence_executor is None:
+                    self._show_message_and_wait(
+                        "EXPERIMENTAL SHRINCS POC\n"
+                        "Research only - NOT audited.\n"
+                        "Stateful mode burns leaves.\n"
+                        "Press any key to continue"
+                    )
             result = self.current.run()
             if result == MENU_CONTINUE:
                 result = None
@@ -286,7 +298,8 @@ class SimulatorApp:
             progress_cb=self._make_progress_cb("K210 KEF Backup"),
         )
         self.sd_dir.mkdir(parents=True, exist_ok=True)
-        self.kef_path.write_bytes(enc.data)
+        wrapped = kef_v20_wrap(DEFAULT_KEF_SALT, DEFAULT_KEF_ITERS, enc.data)
+        self.kef_path.write_bytes(wrapped)
 
         fp_hex = enc.fingerprint.hex()[:16]
         self._show_message_and_wait(
@@ -309,11 +322,12 @@ class SimulatorApp:
         self.ctx.display.draw_centered_text(
             f"Decrypting KEF v20\non {self.bridge.backend_name}\n(K210Aes GCM)..."
         )
+        salt, _ver, iters, raw_kef_payload = kef_v20_unwrap(self.kef_path.read_bytes())
         dec = self.bridge.kef_decrypt(
-            self.kef_path.read_bytes(),
+            raw_kef_payload,
             DEFAULT_KEF_PIN,
-            DEFAULT_KEF_SALT,
-            iterations=DEFAULT_KEF_ITERS,
+            salt,
+            iterations=iters,
             progress_cb=self._make_progress_cb("K210 KEF Restore"),
         )
         raw = dec.data
@@ -478,17 +492,24 @@ class SimulatorApp:
 
         if res.was_stateful:
             self.leaf_counter = res.new_flash_ctr
+        else:
+            self.stateful_allowed = False
 
+        msg_sha256 = hashlib.sha256(message).digest()
         env = SignatureEnvelope(
             mode=env_mode,
             pubkey=self.key_pubkey,
             p521_pub=self.key_p521_pub if self._sign_hybrid else None,
             ctx=ctx,
-            msg_sha256=hashlib.sha256(message).digest(),
+            msg_sha256=msg_sha256,
             shrincs_sig=res.shrincs_sig,
             p521_sig=res.p521_sig,
         )
-        stem = f"{'hybrid' if self._sign_hybrid else 'shrincs'}_{source}_leaf{res.used_leaf_ctr}"
+        prefix = "hybrid" if self._sign_hybrid else "shrincs"
+        if res.was_stateful:
+            stem = f"{prefix}_{source}_leaf{res.used_leaf_ctr}"
+        else:
+            stem = f"{prefix}_{source}_sl_{msg_sha256.hex()[:8]}"
         paths = export_to_sd(
             self.sd_dir,
             stem,
@@ -552,6 +573,11 @@ class SimulatorApp:
             env_path, message = found
 
         env = decode_envelope(env_path.read_bytes())
+        if hashlib.sha256(message).digest() != env.msg_sha256:
+            self._show_message_and_wait(
+                "Verify: INVALID\nMessage SHA-256 mismatch\nPress key to continue"
+            )
+            return 0
         self.ctx.display.draw_centered_text(
             f"Verifying on {self.bridge.backend_name}..."
         )
@@ -622,7 +648,28 @@ class SimulatorApp:
         self.ctx.display.draw_menu(title, labels, selected)
 
 
+def _ensure_krux_paths() -> None:
+    krux_root = Path(
+        os.environ.get("KRUX_ROOT", Path(__file__).resolve().parents[3] / "krux")
+    ).resolve()
+    krux_simulator = krux_root / "simulator"
+    krux_source = krux_root / "src"
+    if not (krux_simulator / "kruxsim").is_dir() or not (krux_source / "krux").is_dir():
+        raise RuntimeError("Krux simulator/runtime checkout not found; set KRUX_ROOT")
+    os.chdir(krux_simulator)
+    for entry in (
+        str(POC_ROOT / "src"),
+        str(POC_ROOT / "simulator"),
+        str(krux_source),
+        str(krux_simulator),
+    ):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+
 def run(device, sequence="", backend="emulator", log_level="INFO"):
+    _ensure_krux_paths()
+
     import pygame as pg
     from kruxsim import events, devices
 
@@ -635,16 +682,6 @@ def run(device, sequence="", backend="emulator", log_level="INFO"):
         backend,
         log_level,
     )
-
-    krux_root = Path(
-        os.environ.get("KRUX_ROOT", Path(__file__).resolve().parents[3] / "krux")
-    )
-    krux_simulator = krux_root / "simulator"
-    krux_source = krux_root / "src"
-    if not (krux_simulator / "kruxsim").is_dir() or not (krux_source / "krux").is_dir():
-        raise RuntimeError("Krux simulator/runtime checkout not found; set KRUX_ROOT")
-    os.chdir(krux_simulator)
-    sys.path[:0] = [str(krux_simulator), str(krux_source)]
 
     runtime.initialize(device)
     screen = pg.display.get_surface()
@@ -684,7 +721,10 @@ def run(device, sequence="", backend="emulator", log_level="INFO"):
                     app.handle_key_event(event.key, runtime.BUTTONS)
                 elif event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
                     with app.ctx.display.lock:
-                        if app.ctx.display.viewport.collidepoint(event.pos):
+                        if (
+                            app.ctx.display.viewport is not None
+                            and app.ctx.display.viewport.collidepoint(event.pos)
+                        ):
                             touchscreen = (
                                 runtime.GT911.touch_control
                                 if device == devices.WONDER_K
@@ -725,6 +765,7 @@ def run(device, sequence="", backend="emulator", log_level="INFO"):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    _ensure_krux_paths()
     from kruxsim import devices
 
     run(
