@@ -122,10 +122,6 @@ def test_ab_ping_pong_store_then_sign_and_corruption_recovery(tmp_path):
     assert hw_store.reserve_next_leaf(pk, 2, _sha256, base_dir=base) == (True, 0, 1)
     assert hw_store.load_state(pk, _sha256, base_dir=base) == (1, 2, 1)
 
-    # Simulate power loss corrupting slot 0 (older slot): slot 1 remains authoritative
-    (tmp_path / hw_store.STATE_SLOTS[0]).write_bytes(b"\x00" * 50)
-    assert hw_store.load_state(pk, _sha256, base_dir=base) == (1, 2, 1)
-
     # Second stateful sign commits ctr=2 to slot 0 BEFORE signing leaf 1
     assert hw_store.reserve_next_leaf(pk, 2, _sha256, base_dir=base) == (True, 1, 2)
     assert hw_store.load_state(pk, _sha256, base_dir=base) == (0, 3, 2)
@@ -134,9 +130,15 @@ def test_ab_ping_pong_store_then_sign_and_corruption_recovery(tmp_path):
     assert hw_store.reserve_next_leaf(pk, 2, _sha256, base_dir=base) == (False, 2, 2)
     assert hw_store.load_state(pk, _sha256, base_dir=base) == (0, 3, 2)
 
-    # Simulate power loss corrupting newest slot 0 -> falls back to intact slot 1
+    # Any corrupted slot is compromised state: never fall back to the older slot
+    # (that would reuse an already-signed WOTS+C leaf). Stateless-only instead.
     (tmp_path / hw_store.STATE_SLOTS[0]).write_bytes(b"corrupt")
-    assert hw_store.load_state(pk, _sha256, base_dir=base) == (1, 2, 1)
+    assert hw_store.load_state(pk, _sha256, base_dir=base) is None
+    assert hw_store.reserve_next_leaf(pk, 2, _sha256, base_dir=base) == (
+        False,
+        0,
+        -1,
+    )
 
     # Different key never reuses another key's flash state
     assert hw_store.load_state(other_pk, _sha256, base_dir=base) is None
@@ -145,6 +147,87 @@ def test_ab_ping_pong_store_then_sign_and_corruption_recovery(tmp_path):
         0,
         -1,
     )
+
+
+def test_corrupted_older_slot_also_forces_stateless(tmp_path):
+    base = str(tmp_path)
+    pk = b"\x33" * 48
+    hw_store.init_state(pk, _sha256, base_dir=base)
+    assert hw_store.reserve_next_leaf(pk, 4, _sha256, base_dir=base) == (True, 0, 1)
+    (tmp_path / hw_store.STATE_SLOTS[0]).write_bytes(b"\x00" * 50)
+    assert hw_store.load_state(pk, _sha256, base_dir=base) is None
+
+    # A freshly generated key recovers from a corrupted slot with a clean state
+    hw_store.init_state(pk, _sha256, base_dir=base)
+    state = hw_store.load_state(pk, _sha256, base_dir=base)
+    assert state is not None and state[2] == 0
+
+
+def test_write_slot_read_back_verify_blocks_signature(tmp_path, monkeypatch):
+    base = str(tmp_path)
+    pk = b"\x44" * 48
+    hw_store.init_state(pk, _sha256, base_dir=base)
+
+    # Simulate a flash page error: stored bytes differ from what was written.
+    monkeypatch.setattr(
+        hw_store,
+        "_read_back",
+        lambda path: b"\x00" * hw_store.STATE_RECORD_LEN,
+    )
+    with pytest.raises(OSError):
+        hw_store.reserve_next_leaf(pk, 4, _sha256, base_dir=base)
+
+
+def test_build_ceiling_matches_kboot_and_kdf_and_error_raise():
+    build = (FIRMWARE_DIR / "build.sh").read_text(encoding="utf-8")
+    assert "KBOOT_SLOT_MAX_BYTES=3145728" in build
+    assert "0x310000" not in build
+
+    mod_c = (FIRMWARE_DIR / "modshrincs/modshrincs.c").read_text(encoding="utf-8")
+    assert "mp_raise_msg_varg" not in mod_c
+    assert "nlr_raise(mp_obj_new_exception_msg_varg(" in mod_c
+
+    assert hw_store.KEF_DEFAULT_ITERATIONS == 100000
+
+
+def _hkdf(ikm, salt=b"", info=b"", out_len=48):
+    import hmac
+
+    prk = hmac.new(salt or b"\x00" * 32, ikm, hashlib.sha256).digest()
+    out, t, i = b"", b"", 1
+    while len(out) < out_len:
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        out += t
+        i += 1
+    return out[:out_len]
+
+
+def test_backup_iv_uses_real_entropy_counter_and_fails_loudly(tmp_path):
+    base = str(tmp_path)
+    sk = bytes(range(82))
+    ent = b"\xa5" * 32
+
+    # Monotonic backup counter persists across calls
+    assert hw_store.next_backup_counter(base_dir=base) == 1
+    assert hw_store.next_backup_counter(base_dir=base) == 2
+
+    iv = hw_store.derive_iv12(ent, sk, 2, 1234, _hkdf)
+    assert len(iv) == 12
+    assert iv == hw_store.derive_iv12(ent, sk, 2, 1234, _hkdf)
+    # Every input changes the IV
+    assert iv != hw_store.derive_iv12(b"\x5a" * 32, sk, 2, 1234, _hkdf)
+    assert iv != hw_store.derive_iv12(ent, sk, 3, 1234, _hkdf)
+    assert iv != hw_store.derive_iv12(ent, sk, 2, 1235, _hkdf)
+
+    # No / weak entropy must raise, never fall back silently
+    for bad in (None, b"", b"\x00" * 8):
+        with pytest.raises(ValueError):
+            hw_store.derive_iv12(bad, sk, 2, 1234, _hkdf)
+
+    # app.py must not use os.urandom and must reject identical entropy frames
+    app_src = (FIRMWARE_PY_DIR / "shrincs_hw/app.py").read_text(encoding="utf-8")
+    assert "os.urandom" not in app_src
+    assert "frames[0] == frames[1]" in app_src
 
 
 def test_key_backup_plaintext_pack_unpack():

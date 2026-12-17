@@ -19,7 +19,7 @@ STATE_SLOTS = ("shrincs_st_a.bin", "shrincs_st_b.bin")
 
 KEY_BACKUP_MAGIC = b"KSK1"
 KEF_VERSION_GCM = 20
-KEF_DEFAULT_ITERATIONS = 10000
+KEF_DEFAULT_ITERATIONS = 100000
 KEF_DEFAULT_ID = b"krux-shrincs-v1"
 
 
@@ -58,8 +58,10 @@ def _parse_state_record(raw, sha256_fn):
     return (generation, leaf_ctr, pubkey)
 
 
-def _read_all_valid_slots(sha256_fn, base_dir="/flash"):
+def _scan_slots(sha256_fn, base_dir="/flash"):
+    """Return (valid_entries, corrupt_count). Missing files are not corrupt."""
     valid = []
+    corrupt = 0
     for idx in (0, 1):
         path = _slot_path(base_dir, idx)
         try:
@@ -68,21 +70,40 @@ def _read_all_valid_slots(sha256_fn, base_dir="/flash"):
         except OSError:
             continue
         parsed = _parse_state_record(raw, sha256_fn)
-        if parsed is not None:
+        if parsed is None:
+            corrupt += 1
+        else:
             valid.append((idx, parsed[0], parsed[1], parsed[2]))
-    return valid
+    return (valid, corrupt)
+
+
+def _read_all_valid_slots(sha256_fn, base_dir="/flash"):
+    return _scan_slots(sha256_fn, base_dir=base_dir)[0]
+
+
+def _read_back(path):
+    with open(path, "rb") as f:
+        return f.read(STATE_RECORD_LEN + 1)
 
 
 def _write_slot(slot_idx, record, base_dir="/flash"):
     path = _slot_path(base_dir, slot_idx)
     with open(path, "wb") as f:
         f.write(record)
+    # Read-back verify after close: never release a signature on unpersisted state.
+    if _read_back(path) != record:
+        raise OSError("state slot read-back verify failed")
 
 
 def load_state(pubkey, sha256_fn, base_dir="/flash"):
-    """Return (slot_idx, generation, leaf_ctr) for pubkey or None if unmatched."""
-    valid = _read_all_valid_slots(sha256_fn, base_dir=base_dir)
-    if not valid:
+    """Return (slot_idx, generation, leaf_ctr) for pubkey or None if unmatched.
+
+    A slot file that exists but fails its integrity check is treated as
+    compromised state: returns None (stateless-only) instead of falling back to
+    the other slot, which could reuse an already-signed WOTS+C leaf.
+    """
+    valid, corrupt = _scan_slots(sha256_fn, base_dir=base_dir)
+    if corrupt or not valid:
         return None
     # Highest monotonic generation across both slots is the authoritative record.
     latest = valid[0]
@@ -96,7 +117,7 @@ def load_state(pubkey, sha256_fn, base_dir="/flash"):
 
 def init_state(pubkey, sha256_fn, base_dir="/flash"):
     """Initialize Store-then-Sign counter = 0 for a freshly generated key."""
-    valid = _read_all_valid_slots(sha256_fn, base_dir=base_dir)
+    valid, corrupt = _scan_slots(sha256_fn, base_dir=base_dir)
     if valid:
         latest = valid[0]
         for entry in valid[1:]:
@@ -109,6 +130,12 @@ def init_state(pubkey, sha256_fn, base_dir="/flash"):
         next_gen = 1
     record = _pack_state_record(next_gen, 0, pubkey, sha256_fn)
     _write_slot(next_slot, record, base_dir=base_dir)
+    if corrupt:
+        # Fresh key: heal the corrupted slot so state is not stuck stateless-only.
+        next_slot = 1 - next_slot
+        next_gen += 1
+        record = _pack_state_record(next_gen, 0, pubkey, sha256_fn)
+        _write_slot(next_slot, record, base_dir=base_dir)
     return (next_slot, next_gen, 0)
 
 
@@ -135,6 +162,47 @@ def reserve_next_leaf(pubkey, max_leaves, sha256_fn, base_dir="/flash"):
     record = _pack_state_record(next_gen, next_ctr, pubkey, sha256_fn)
     _write_slot(next_slot, record, base_dir=base_dir)
     return (True, leaf_ctr, next_ctr)
+
+
+BACKUP_COUNTER_FILE = "shrincs_bkp_ctr.bin"
+MIN_IV_ENTROPY_BYTES = 16
+
+
+def next_backup_counter(base_dir="/flash"):
+    """Increment and persist a monotonic 8-byte backup counter; return new value."""
+    base = base_dir[:-1] if base_dir.endswith("/") else base_dir
+    path = "%s/%s" % (base, BACKUP_COUNTER_FILE)
+    current = 0
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(9)
+        if len(raw) == 8:
+            current = struct.unpack("<Q", raw)[0]
+    except OSError:
+        pass
+    new_value = current + 1
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", new_value))
+    return new_value
+
+
+def derive_iv12(entropy, seckey, counter, ticks_us, hkdf_fn):
+    """Derive a 12-byte GCM IV from real entropy, key, counter, and ticks.
+
+    MaixPy in Krux has no os.urandom, so callers must supply camera entropy.
+    Raises ValueError (never falls back silently) if entropy is missing/weak.
+    """
+    if not entropy or len(entropy) < MIN_IV_ENTROPY_BYTES:
+        raise ValueError("insufficient entropy for AES-GCM IV")
+    if entropy == b"\x00" * len(entropy):
+        raise ValueError("insufficient entropy for AES-GCM IV")
+    ikm = entropy + seckey + struct.pack("<QQ", counter, ticks_us & 0xFFFFFFFFFFFFFFFF)
+    return hkdf_fn(
+        ikm,
+        salt=b"krux-shrincs-kef-iv",
+        info=b"gcm-iv-12",
+        out_len=12,
+    )
 
 
 def pack_key_backup_plaintext(seckey, p521_priv=b""):

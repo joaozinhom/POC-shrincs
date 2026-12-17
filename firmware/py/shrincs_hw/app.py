@@ -62,6 +62,8 @@ from shrincs_hw.storage import (
     KEF_DEFAULT_ID,
     load_state,
     init_state,
+    next_backup_counter,
+    derive_iv12,
     reserve_next_leaf,
     pack_key_backup_plaintext,
     unpack_key_backup_plaintext,
@@ -85,18 +87,14 @@ def _warmup_hw_sha256():
         pass
 
 
-def _random_iv12(seckey):
-    """Derive a fresh 12-byte GCM IV mixing urandom, ticks, and key material."""
-    try:
-        rnd = os.urandom(16)
-    except Exception:
-        rnd = b""
-    tick_s = "%d" % time.ticks_us()
-    return shrincs.hkdf_sha256(
-        rnd + seckey + tick_s.encode("ascii"),
-        salt=b"krux-shrincs-kef-iv",
-        info=b"gcm-iv-12",
-        out_len=12,
+def _random_iv12(seckey, entropy):
+    """Derive a 12-byte GCM IV from camera entropy, monotonic counter, and ticks.
+
+    Krux's MaixPy has no OS random source; raises ValueError if entropy is missing.
+    """
+    counter = next_backup_counter(base_dir=FLASH_DIR)
+    return derive_iv12(
+        entropy, seckey, counter, time.ticks_us(), shrincs.hkdf_sha256
     )
 
 
@@ -334,6 +332,10 @@ class ShrincsLoginPage(ShrincsBasePage):
                 return MENU_CONTINUE
             frames.append(digest)
 
+        if frames[0] == frames[1]:
+            self.flash_error("Identical frames\nMove the camera\nand retry")
+            return MENU_CONTINUE
+
         seed = shrincs.hkdf_sha256(
             frames[0] + frames[1],
             salt=b"krux-shrincs-camera-v1",
@@ -544,13 +546,21 @@ class ShrincsHomePage(ShrincsBasePage):
             return MENU_CONTINUE
 
         self.ctx.display.clear()
+        self.ctx.display.draw_centered_text("Camera entropy\nfor backup IV")
+        time.sleep_ms(600)
+        iv_entropy = CameraEntropy(self.ctx).capture(show_entropy_details=False)
+        if iv_entropy is None:
+            self.flash_error("Entropy required\nfor backup IV")
+            return MENU_CONTINUE
+
+        self.ctx.display.clear()
         self.ctx.display.draw_centered_text("Encrypting KEF v20...")
         wdt.feed()
         try:
             plain = pack_key_backup_plaintext(
                 self.session.seckey, self.session.p521_priv
             )
-            iv = _random_iv12(self.session.seckey)
+            iv = _random_iv12(self.session.seckey, iv_entropy)
             cipher = KefCipher(pin1, KEF_DEFAULT_ID, KEF_DEFAULT_ITERATIONS)
             payload = cipher.encrypt(plain, KEF_VERSION_GCM, iv=iv)
             kef_bytes = kef_wrap(

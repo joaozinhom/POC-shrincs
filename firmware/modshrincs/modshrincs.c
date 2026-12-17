@@ -158,7 +158,7 @@ static void shrincs_progress_trampoline(
 }
 
 STATIC void raise_shrincs_error(const char *op, int rc) {
-    mp_raise_msg_varg(&mp_type_ValueError, "%s failed (rc=%d)", op, rc);
+    nlr_raise(mp_obj_new_exception_msg_varg(&mp_type_ValueError, "%s failed (rc=%d)", op, rc));
 }
 
 /* shrincs.hkdf_sha256(ikm, salt=b"", info=b"", out_len=48) -> bytes */

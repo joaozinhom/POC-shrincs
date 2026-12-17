@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KRUX_ROOT="${KRUX_ROOT:-$ROOT/../krux}"
 OUT_BASE="${OUT_BASE:-$ROOT/build}"
 BAUDRATE="${BAUDRATE:-2000000}"
-KBOOT_SLOT_MAX_BYTES=3211264 # 0x310000 (Slot A 0x080000 .. Slot B 0x390000)
+KBOOT_SLOT_MAX_BYTES=3145728 # 0x300000 (Kboot bootloader_hi limit; slots at 0x080000 / 0x390000)
 
 if [ -z "${TOOLCHAIN_JOBS:-}" ]; then
     if command -v nproc >/dev/null 2>&1; then
