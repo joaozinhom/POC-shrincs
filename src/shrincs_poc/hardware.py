@@ -59,7 +59,7 @@ class Display:
         self._refresh()
 
     @_surface_locked
-    def draw_centered_text(self, text):
+    def draw_centered_text(self, text, color=0xFFFF):
         import runtime
         from kruxsim import devices
 
@@ -71,7 +71,7 @@ class Display:
         line_height = font.get_sized_height()
         y = max(8, (self.height - len(lines) * line_height) // 2)
         for line in lines:
-            rendered, _ = font.render(line, lcd.rgb565torgb888(0xFFFF))
+            rendered, _ = font.render(line, lcd.rgb565torgb888(color))
             x = max(4, (self.width - rendered.get_width()) // 2)
             self.surface.blit(rendered, (x, y))
             y += line_height

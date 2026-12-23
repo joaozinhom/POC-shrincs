@@ -79,6 +79,19 @@ def _sha256_bytes(data):
     return sw_sha256(data).digest()
 
 
+def _elapsed_ms(start_ms):
+    diff = time.ticks_diff(time.ticks_ms(), start_ms)
+    return 0 if diff < 0 else diff
+
+
+def format_elapsed_ms(elapsed_ms):
+    """Format an elapsed millisecond duration cleanly for K210 LCD lines."""
+    ms = 0 if elapsed_ms < 0 else int(elapsed_ms)
+    if ms < 1000:
+        return "%d ms" % ms
+    return "%d.%03d s" % (ms // 1000, ms % 1000)
+
+
 def _warmup_hw_sha256():
     """Warm up K210 SHA-256 peripheral before KEF PBKDF2-HMAC-SHA256 calls."""
     try:
@@ -172,6 +185,14 @@ class ShrincsBasePage(Page):
         ur_obj = UR("bytes", cbor)
         self.display_qr_codes(ur_obj, qr_format=FORMAT_UR, title=title)
 
+    def _show_timed_result(self, text, color=None):
+        """Hold a timed result on screen until the user presses a button/touch."""
+        self.ctx.display.clear()
+        if color is None:
+            color = theme.go_color
+        self.ctx.display.draw_centered_text(text, color)
+        self.ctx.input.wait_for_button()
+
     def _verify_signature_flow(self):
         """Verify a KSH1 .ksh envelope + .msg from SD card or ur:bytes QR."""
         source_menu = Menu(
@@ -259,6 +280,7 @@ class ShrincsBasePage(Page):
         wdt.feed()
 
         try:
+            t_verify_start = time.ticks_ms()
             shrincs_ok = shrincs.verify(
                 env["pubkey"], msg_bytes, env["shrincs_sig"], env["ctx"]
             )
@@ -273,6 +295,7 @@ class ShrincsBasePage(Page):
                 p521_ok = shrincs.p521_verify(
                     env["p521_pub"], msg_bytes, env["p521_sig"]
                 )
+            verify_ms = _elapsed_ms(t_verify_start)
         except Exception as e:
             self.flash_error("Verify error:\n%s" % str(e))
             return MENU_CONTINUE
@@ -280,8 +303,14 @@ class ShrincsBasePage(Page):
         fp_short = hex_encode(_sha256_bytes(env["pubkey"]))[:12]
         if shrincs_ok and p521_ok:
             label = "HYBRID VALID" if is_hybrid else "SHRINCS VALID"
-            self.flash_success(
-                "%s\nFP: %s\nSig: %d B" % (label, fp_short, len(env["shrincs_sig"]))
+            self._show_timed_result(
+                "%s\nFP: %s\nSig: %d B\nVerify: %s\n\nPress to continue"
+                % (
+                    label,
+                    fp_short,
+                    len(env["shrincs_sig"]),
+                    format_elapsed_ms(verify_ms),
+                )
             )
         else:
             self.flash_error(
@@ -346,6 +375,7 @@ class ShrincsLoginPage(ShrincsBasePage):
         gc.collect()
 
         progress = ProgressRenderer(self.ctx, "Keygen BXMSS-8 + P-521")
+        t_keygen_start = time.ticks_ms()
         seckey, pubkey, p521_priv, p521_pub, _ = shrincs.keygen(
             seed,
             shrincs.FXMSS_SHAPE_BALANCED,
@@ -353,6 +383,7 @@ class ShrincsLoginPage(ShrincsBasePage):
             False,
             progress,
         )
+        keygen_ms = _elapsed_ms(t_keygen_start)
         del seed
         gc.collect()
 
@@ -362,8 +393,9 @@ class ShrincsLoginPage(ShrincsBasePage):
         self.session = ShrincsSession(
             seckey, pubkey, p521_priv, p521_pub, restored_backup=False
         )
-        self.flash_success(
-            "Key Ready (256 leaves)\nFP: %s" % self.session.fp_hex[:16]
+        self._show_timed_result(
+            "Key Ready (256 leaves)\nFP: %s\nKeygen: %s\n\nPress to continue"
+            % (self.session.fp_hex[:16], format_elapsed_ms(keygen_ms))
         )
         return MENU_EXIT
 
@@ -677,6 +709,7 @@ class ShrincsHomePage(ShrincsBasePage):
         sig_kind = "Stateful #%d" % used_ctr if use_stateful else "Stateless SLH-DSA"
         progress = ProgressRenderer(self.ctx, "Signing (%s)" % sig_kind)
         try:
+            t_sign_start = time.ticks_ms()
             shrincs_sig = shrincs.sign(
                 self.session.seckey,
                 message,
@@ -686,11 +719,15 @@ class ShrincsHomePage(ShrincsBasePage):
                 None,
                 progress,
             )
+            shrincs_sign_ms = _elapsed_ms(t_sign_start)
             p521_sig = None
+            p521_sign_ms = 0
             if hybrid:
                 self.ctx.display.clear()
                 self.ctx.display.draw_centered_text("Signing P-521...")
+                t_p521_start = time.ticks_ms()
                 p521_sig = shrincs.p521_sign(self.session.p521_priv, message)
+                p521_sign_ms = _elapsed_ms(t_p521_start)
         except Exception as e:
             self.flash_error("Sign failed:\n%s" % str(e))
             return MENU_CONTINUE
@@ -699,12 +736,42 @@ class ShrincsHomePage(ShrincsBasePage):
         self.ctx.display.clear()
         self.ctx.display.draw_centered_text("Self-verifying...")
         wdt.feed()
+        t_verify_start = time.ticks_ms()
         ok = shrincs.verify(self.session.pubkey, message, shrincs_sig, ctx_bytes)
         if ok and hybrid:
             ok = shrincs.p521_verify(self.session.p521_pub, message, p521_sig)
+        self_verify_ms = _elapsed_ms(t_verify_start)
         if not ok:
             self.flash_error("SELF-VERIFY FAILED!\nAborted export.")
             return MENU_CONTINUE
+
+        if hybrid:
+            timing_text = (
+                "Signed (%s)\nSig: %d B + P-521\n\n"
+                "SHRINCS: %s\nP-521: %s\nTotal: %s\nVerify: %s\n\n"
+                "Press to continue"
+                % (
+                    sig_kind,
+                    len(shrincs_sig),
+                    format_elapsed_ms(shrincs_sign_ms),
+                    format_elapsed_ms(p521_sign_ms),
+                    format_elapsed_ms(shrincs_sign_ms + p521_sign_ms),
+                    format_elapsed_ms(self_verify_ms),
+                )
+            )
+        else:
+            timing_text = (
+                "Signed (%s)\nSig: %d B\n\n"
+                "Sign: %s\nVerify: %s\n\n"
+                "Press to continue"
+                % (
+                    sig_kind,
+                    len(shrincs_sig),
+                    format_elapsed_ms(shrincs_sign_ms),
+                    format_elapsed_ms(self_verify_ms),
+                )
+            )
+        self._show_timed_result(timing_text)
 
         if hybrid:
             env_mode = (
@@ -739,6 +806,9 @@ class ShrincsHomePage(ShrincsBasePage):
             message=message,
             msg_sha256=msg_sha256,
             ctx_bytes=ctx_bytes,
+            shrincs_sign_ms=shrincs_sign_ms,
+            p521_sign_ms=p521_sign_ms,
+            self_verify_ms=self_verify_ms,
         )
         return MENU_CONTINUE
 
@@ -754,6 +824,9 @@ class ShrincsHomePage(ShrincsBasePage):
         message,
         msg_sha256,
         ctx_bytes,
+        shrincs_sign_ms=0,
+        p521_sign_ms=0,
+        self_verify_ms=0,
     ):
         kind_tag = "sf%03d" % used_ctr if use_stateful else "sl"
         prefix = "hyb" if hybrid else "shr"
@@ -792,6 +865,10 @@ class ShrincsHomePage(ShrincsBasePage):
                     "shrincs_sig_bytes": len(shrincs_sig),
                     "p521_sig_bytes": len(p521_sig) if p521_sig else 0,
                     "envelope_bytes": len(env_bytes),
+                    "shrincs_sign_ms": shrincs_sign_ms,
+                    "p521_sign_ms": p521_sign_ms,
+                    "sign_total_ms": shrincs_sign_ms + p521_sign_ms,
+                    "self_verify_ms": self_verify_ms,
                 }
                 try:
                     with SDHandler() as sd:

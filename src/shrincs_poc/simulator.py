@@ -69,6 +69,21 @@ DEFAULT_KEF_SALT = b"krux-shrincs-kef-v20"
 DEFAULT_KEF_ITERS = 10_000
 CTX_SHRINCS_MSG = b"krux-shrincs-message-v1"
 CTX_HYBRID_P521 = b"krux-shrincs-p521-psbt-v1"
+KRUX_GO_COLOR = 0xE007
+KRUX_ERROR_COLOR = 0x00F8
+
+
+def _elapsed_ms(start_monotonic: float) -> int:
+    diff = int((time.monotonic() - start_monotonic) * 1000)
+    return 0 if diff < 0 else diff
+
+
+def format_elapsed_ms(elapsed_ms: int) -> str:
+    """Format an elapsed millisecond duration identically to firmware/py/shrincs_hw/app.py."""
+    ms = 0 if elapsed_ms < 0 else int(elapsed_ms)
+    if ms < 1000:
+        return "%d ms" % ms
+    return "%d.%03d s" % (ms // 1000, ms % 1000)
 
 
 def resolve_device(devices, name):
@@ -212,6 +227,10 @@ class SimulatorApp:
         self.ctx.display.draw_centered_text(text)
         return self.ctx.input.wait_for_button()
 
+    def _show_timed_result(self, text, color=KRUX_GO_COLOR):
+        self.ctx.display.draw_centered_text(text, color=color)
+        return self.ctx.input.wait_for_button()
+
     def _make_progress_cb(self, title: str):
         def _cb(percent: int, stage: str, detail: str):
             if hasattr(self.ctx.display, "draw_progress"):
@@ -250,12 +269,14 @@ class SimulatorApp:
         seed_res = self.bridge.derive_seed_hkdf(
             frame_digests, progress_cb=self._make_progress_cb("K210 HKDF Seed")
         )
+        t_keygen_start = time.monotonic()
         kg = self.bridge.keygen(
             seed_res.seed,
             POC_FXMSS_SHAPE_BALANCED,
             POC_FXMSS_DEPTH,
             progress_cb=self._make_progress_cb("K210 Keygen (HW SHA)"),
         )
+        keygen_ms = _elapsed_ms(t_keygen_start)
 
         self.key_seckey = kg.seckey
         self.key_pubkey = kg.pubkey
@@ -269,12 +290,15 @@ class SimulatorApp:
         self.current = self.home
 
         fp_hex = kg.fingerprint.hex()[:16]
-        self._show_message_and_wait(
-            "SHRINCS Key Created!\n"
-            f"FP: {fp_hex}...\n"
-            f"Leaves: 0/{POC_FXMSS_MAX_LEAVES} (BXMSS-8)\n"
-            f"RV64 inst: {kg.minstret}\n"
-            "Press key to continue"
+        BACKEND_LOGGER.info(
+            "Keygen complete: fp=%s keygen_ms=%d minstret=%d",
+            fp_hex,
+            keygen_ms,
+            kg.minstret,
+        )
+        self._show_timed_result(
+            "Key Ready (256 leaves)\nFP: %s\nKeygen: %s\n\nPress to continue"
+            % (fp_hex, format_elapsed_ms(keygen_ms))
         )
         return 1
 
@@ -455,6 +479,7 @@ class SimulatorApp:
 
         use_sf = self.stateful_allowed and (self.leaf_counter < POC_FXMSS_MAX_LEAVES)
         sign_title = "K210 Sign (SF)" if use_sf else "K210 Sign (SL)"
+        t_sign_wall = time.monotonic()
         if self._sign_hybrid:
             res = self.bridge.sign_hybrid_p521(
                 self.key_seckey,
@@ -489,6 +514,10 @@ class SimulatorApp:
                 MODE_SHRINCS_STATEFUL if res.was_stateful else MODE_SHRINCS_STATELESS
             )
             raw_sig = res.shrincs_sig
+        wall_ms = _elapsed_ms(t_sign_wall)
+        shrincs_sign_ms = res.shrincs_sign_ms or wall_ms
+        p521_sign_ms = res.p521_sign_ms if self._sign_hybrid else 0
+        self_verify_ms = res.self_verify_ms
 
         if res.was_stateful:
             self.leaf_counter = res.new_flash_ctr
@@ -524,6 +553,10 @@ class SimulatorApp:
                 "self_verified": res.self_verified,
                 "shrincs_sig_bytes": len(res.shrincs_sig),
                 "p521_sig_bytes": len(res.p521_sig) if res.p521_sig else 0,
+                "shrincs_sign_ms": shrincs_sign_ms,
+                "p521_sign_ms": p521_sign_ms,
+                "sign_total_ms": shrincs_sign_ms + p521_sign_ms,
+                "self_verify_ms": self_verify_ms,
                 "minstret": res.minstret,
                 "sha256_stats": res.sha256_stats,
                 "msg_sha256": hashlib.sha256(message).hexdigest(),
@@ -537,13 +570,48 @@ class SimulatorApp:
         # Animated UR QR parts for both raw signature and versioned envelope
         env_parts = encode_animated_ur_parts(encode_envelope(env), max_fragment_len=200)
         raw_parts = encode_animated_ur_parts(raw_sig, max_fragment_len=200)
-        self._show_message_and_wait(
-            "Signed & Self-Verified!\n"
-            f"Sig: {len(raw_sig)}B ({'SF' if res.was_stateful else 'SL'})\n"
-            f"SD: {paths['envelope'].name}\n"
-            f"UR QR: {len(raw_parts)} raw / {len(env_parts)} env\n"
-            f"RV64 inst: {res.minstret}"
+        BACKEND_LOGGER.info(
+            "Signed: sd=%s ur_raw=%d ur_env=%d shrincs_ms=%d p521_ms=%d verify_ms=%d minstret=%d",
+            paths["envelope"].name,
+            len(raw_parts),
+            len(env_parts),
+            shrincs_sign_ms,
+            p521_sign_ms,
+            self_verify_ms,
+            res.minstret,
         )
+        sig_kind = (
+            "Stateful #%d" % res.used_leaf_ctr
+            if res.was_stateful
+            else "Stateless SLH-DSA"
+        )
+        if self._sign_hybrid:
+            timing_text = (
+                "Signed (%s)\nSig: %d B + P-521\n\n"
+                "SHRINCS: %s\nP-521: %s\nTotal: %s\nVerify: %s\n\n"
+                "Press to continue"
+                % (
+                    sig_kind,
+                    len(res.shrincs_sig),
+                    format_elapsed_ms(shrincs_sign_ms),
+                    format_elapsed_ms(p521_sign_ms),
+                    format_elapsed_ms(shrincs_sign_ms + p521_sign_ms),
+                    format_elapsed_ms(self_verify_ms),
+                )
+            )
+        else:
+            timing_text = (
+                "Signed (%s)\nSig: %d B\n\n"
+                "Sign: %s\nVerify: %s\n\n"
+                "Press to continue"
+                % (
+                    sig_kind,
+                    len(res.shrincs_sig),
+                    format_elapsed_ms(shrincs_sign_ms),
+                    format_elapsed_ms(self_verify_ms),
+                )
+            )
+        self._show_timed_result(timing_text)
 
         # Render animated UR QR frames on display (if draw_qr available)
         if hasattr(self.ctx.display, "draw_qr") and env_parts:
@@ -581,7 +649,9 @@ class SimulatorApp:
         self.ctx.display.draw_centered_text(
             f"Verifying on {self.bridge.backend_name}..."
         )
-        if env.p521_sig is not None and env.p521_pub is not None:
+        is_hybrid = env.p521_sig is not None and env.p521_pub is not None
+        t_verify_start = time.monotonic()
+        if is_hybrid:
             vres = self.bridge.verify_hybrid_p521(
                 env.pubkey,
                 env.p521_pub,
@@ -591,7 +661,6 @@ class SimulatorApp:
                 ctx=env.ctx,
                 progress_cb=self._make_progress_cb("K210 Verify+P521"),
             )
-            detail = f"SHRINCS={vres.shrincs_valid} P521={vres.p521_valid}"
         else:
             vres = self.bridge.verify_shrincs(
                 env.pubkey,
@@ -600,15 +669,32 @@ class SimulatorApp:
                 ctx=env.ctx,
                 progress_cb=self._make_progress_cb("K210 Verify"),
             )
-            detail = f"SHRINCS={vres.shrincs_valid}"
-
-        verdict = "VALID" if vres.valid else "INVALID"
-        self._show_message_and_wait(
-            f"Verify: {verdict}\n"
-            f"{detail}\n"
-            f"RV64 inst: {vres.minstret}\n"
-            "Press key to continue"
+        verify_ms = _elapsed_ms(t_verify_start)
+        BACKEND_LOGGER.info(
+            "Verify complete: valid=%s verify_ms=%d minstret=%d",
+            vres.valid,
+            verify_ms,
+            vres.minstret,
         )
+
+        fp_short = hashlib.sha256(env.pubkey).hexdigest()[:12]
+        p521_ok = True if not is_hybrid else bool(vres.p521_valid)
+        if vres.shrincs_valid and p521_ok:
+            label = "HYBRID VALID" if is_hybrid else "SHRINCS VALID"
+            self._show_timed_result(
+                "%s\nFP: %s\nSig: %d B\nVerify: %s\n\nPress to continue"
+                % (
+                    label,
+                    fp_short,
+                    len(env.shrincs_sig),
+                    format_elapsed_ms(verify_ms),
+                )
+            )
+        else:
+            self._show_timed_result(
+                "SIGNATURE INVALID\nSHRINCS=%s P521=%s" % (vres.shrincs_valid, p521_ok),
+                color=KRUX_ERROR_COLOR,
+            )
         return 0
 
     # ==================== Navigation Helpers ====================

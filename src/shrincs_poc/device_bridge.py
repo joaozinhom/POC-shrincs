@@ -220,6 +220,9 @@ class SignResult:
     backend: str
     minstret: int = 0
     sha256_stats: str = ""
+    shrincs_sign_ms: int = 0
+    p521_sign_ms: int = 0
+    self_verify_ms: int = 0
 
 
 @dataclass
@@ -610,6 +613,15 @@ class K210EmulatorBridge:
             if (use_stateful and (flags & SIGN_FLAG_HAS_BXMSS8_CACHE))
             else "00:01:00"
         )
+        stage_starts: dict[str, float] = {}
+        t_call_start = time.monotonic()
+
+        def _timed_progress(pct: int, stage: str, detail: str) -> None:
+            if stage not in stage_starts:
+                stage_starts[stage] = time.monotonic()
+            if progress_cb is not None:
+                progress_cb(pct, stage, detail)
+
         status, minstret, aux, out, sha_stats, _ = self._call_rpc(
             op,
             payload,
@@ -617,14 +629,37 @@ class K210EmulatorBridge:
             resp_dump_bytes=8192,
             virtual_run=vtime,
             persist_flash=use_flash_store_then_sign,
-            progress_cb=progress_cb,
+            progress_cb=_timed_progress,
         )
+        t_call_end = time.monotonic()
         if status != 0:
             raise DeviceBridgeError(f"K210 sign failed: status={status}")
         sig_len = struct.unpack("<I", out[:4])[0]
         shrincs_sig = out[4 : 4 + sig_len]
         p521_sig = (
             out[4 + sig_len : 4 + sig_len + 132] if op == OP_SIGN_HYBRID_P521 else None
+        )
+        t_sign_start = min(
+            (
+                stage_starts[s]
+                for s in ("WOTS_C", "FORS", "HYPERTREE")
+                if s in stage_starts
+            ),
+            default=t_call_start,
+        )
+        t_sv = stage_starts.get("SELF_VERIFY")
+        t_p521 = stage_starts.get("P521_SIGN")
+        if t_sv is not None:
+            shrincs_sign_ms = max(0, int((t_sv - t_sign_start) * 1000))
+            sv_end = t_p521 if t_p521 is not None else t_call_end
+            self_verify_ms = max(0, int((sv_end - t_sv) * 1000))
+        else:
+            shrincs_sign_ms = max(0, int((t_call_end - t_sign_start) * 1000))
+            self_verify_ms = 0
+        p521_sign_ms = (
+            max(0, int((t_call_end - t_p521) * 1000))
+            if (op == OP_SIGN_HYBRID_P521 and t_p521 is not None)
+            else 0
         )
         return SignResult(
             shrincs_sig=shrincs_sig,
@@ -636,6 +671,9 @@ class K210EmulatorBridge:
             backend=self.backend_name,
             minstret=minstret,
             sha256_stats=sha_stats,
+            shrincs_sign_ms=shrincs_sign_ms,
+            p521_sign_ms=p521_sign_ms,
+            self_verify_ms=self_verify_ms,
         )
 
     def sign_shrincs(
@@ -1433,6 +1471,7 @@ class NativeCBridge:
                     self._flash_counters[pk.raw] = new_ctr
         sig = ctypes.create_string_buffer(5777)
         sig_len = ctypes.c_size_t(0)
+        t_sign_start = time.monotonic()
         if bxmss8_cache is not None and len(bxmss8_cache) == BXMSS8_CACHE_BYTES:
             be = _HashBackendC()
             self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
@@ -1470,12 +1509,15 @@ class NativeCBridge:
                 5777,
                 ctypes.byref(sig_len),
             )
+        shrincs_sign_ms = max(0, int((time.monotonic() - t_sign_start) * 1000))
         if rc != 0:
             raise DeviceBridgeError(f"native C sign failed: {rc}")
         sig_bytes = sig.raw[: sig_len.value]
+        t_verify_start = time.monotonic()
         sv = self._lib.shrincs_sw_verify(
             message, len(message), sig_bytes, len(sig_bytes), ctx, len(ctx), pk.raw
         )
+        self_verify_ms = max(0, int((time.monotonic() - t_verify_start) * 1000))
         if sv != 1:
             raise DeviceBridgeError("local self-verify failed")
         if progress_cb is not None:
@@ -1488,6 +1530,8 @@ class NativeCBridge:
             new_flash_ctr=new_ctr,
             self_verified=True,
             backend=self.backend_name,
+            shrincs_sign_ms=shrincs_sign_ms,
+            self_verify_ms=self_verify_ms,
         )
 
     def sign_hybrid_p521(
@@ -1522,10 +1566,14 @@ class NativeCBridge:
         if progress_cb is not None:
             progress_cb(85, "P521_SIGN", "native C")
         p_sig = ctypes.create_string_buffer(132)
+        t_p521_start = time.monotonic()
         if self._lib.p521_sign(p521_priv, message, len(message), p_sig) != 0:
             raise DeviceBridgeError("native C P-521 sign failed")
+        base.p521_sign_ms = max(0, int((time.monotonic() - t_p521_start) * 1000))
+        t_p521_v = time.monotonic()
         if self._lib.p521_verify(p521_pub, message, len(message), p_sig.raw) != 1:
             raise DeviceBridgeError("native C P-521 self-verify failed")
+        base.self_verify_ms += max(0, int((time.monotonic() - t_p521_v) * 1000))
         base.p521_sig = p_sig.raw
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")

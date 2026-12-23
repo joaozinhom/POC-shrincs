@@ -276,3 +276,403 @@ def test_firmware_micropython_syntax_and_nixos_portability_guardrails():
     for mk in (ROOT / "emulator").rglob("Makefile"):
         text = mk.read_text(encoding="utf-8")
         assert "/Users/" not in text, f"hardcoded macOS path in {mk}"
+
+
+def _load_hw_app(monkeypatch, fake_clock, shrincs_stub):
+    import importlib
+    import time as py_time
+    import types
+
+    monkeypatch.setattr(py_time, "ticks_ms", fake_clock.ticks_ms, raising=False)
+    monkeypatch.setattr(py_time, "ticks_diff", fake_clock.ticks_diff, raising=False)
+    monkeypatch.setattr(py_time, "ticks_us", lambda: 0, raising=False)
+    monkeypatch.setattr(py_time, "sleep_ms", lambda _ms: None, raising=False)
+
+    krux_pkg = types.ModuleType("krux")
+    display_mod = types.ModuleType("krux.display")
+    display_mod.FONT_HEIGHT = 16
+    hashes_mod = types.ModuleType("krux.hashes")
+    hashes_mod.sha256 = hashlib.sha256
+    hashes_mod.sha256_hw = hashlib.sha256
+    kef_mod = types.ModuleType("krux.kef")
+    kef_mod.Cipher = object
+    kef_mod.wrap = lambda *a, **k: b""
+    kef_mod.unwrap = lambda *a, **k: (b"", 20, 100000, b"")
+
+    pages_mod = types.ModuleType("krux.pages")
+
+    class _FakePage:
+        def __init__(self, ctx, menu=None):
+            self.ctx = ctx
+            self.menu = menu
+            self.flashes = []
+
+        def flash_text(self, text, *a, **k):
+            self.flashes.append(("text", text))
+
+        def flash_success(self, text, *a, **k):
+            self.flashes.append(("success", text))
+
+        def flash_error(self, text, *a, **k):
+            self.flashes.append(("error", text))
+
+        def prompt(self, text, y):
+            return True
+
+        def has_sd_card(self):
+            return True
+
+        def display_qr_codes(self, *a, **k):
+            pass
+
+    class _FakeMenu:
+        next_choices = []
+
+        def __init__(self, ctx, items, **kwargs):
+            self.items = items
+
+        def run_loop(self):
+            choice = self.next_choices.pop(0) if self.next_choices else None
+            return (0, choice)
+
+    pages_mod.Page = _FakePage
+    pages_mod.Menu = _FakeMenu
+    pages_mod.MENU_CONTINUE = 0
+    pages_mod.MENU_EXIT = 1
+    pages_mod.MENU_SHUTDOWN = 2
+    pages_mod.ESC_KEY = 1
+    pages_mod.LETTERS = "abc"
+    pages_mod.UPPERCASE_LETTERS = "ABC"
+    pages_mod.NUM_SPECIAL_1 = "123"
+    pages_mod.NUM_SPECIAL_2 = "!@#"
+    pages_mod.DIGITS = "0123456789"
+
+    cap_mod = types.ModuleType("krux.pages.capture_entropy")
+
+    class _FakeCam:
+        frames = []
+
+        def __init__(self, ctx):
+            pass
+
+        def capture(self, show_entropy_details=False):
+            return self.frames.pop(0)
+
+    cap_mod.CameraEntropy = _FakeCam
+
+    fm_mod = types.ModuleType("krux.pages.file_manager")
+
+    class _FakeFileManager:
+        next_paths = []
+
+        def __init__(self, ctx):
+            pass
+
+        def select_file(self, file_extension=None):
+            return self.next_paths.pop(0) if self.next_paths else None
+
+    fm_mod.FileManager = _FakeFileManager
+
+    qr_cap_mod = types.ModuleType("krux.pages.qr_capture")
+    qr_cap_mod.QRCodeCapture = object
+    qr_mod = types.ModuleType("krux.qr")
+    qr_mod.FORMAT_UR = 1
+
+    sd_mod = types.ModuleType("krux.sd_card")
+
+    class _FakeSDHandler:
+        written = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def write_binary(self, name, data):
+            self.written[name] = data
+
+        def write(self, name, text):
+            self.written[name] = text
+
+    sd_mod.SDHandler = _FakeSDHandler
+
+    themes_mod = types.ModuleType("krux.themes")
+    themes_mod.theme = types.SimpleNamespace(fg_color=1, go_color=2, error_color=3)
+    wdt_mod = types.ModuleType("krux.wdt")
+    wdt_mod.wdt = types.SimpleNamespace(feed=lambda: None)
+    uur_mod = types.ModuleType("uUR")
+    uur_mod.UR = lambda kind, cbor: (kind, cbor)
+
+    stub_modules = {
+        "shrincs": shrincs_stub,
+        "uUR": uur_mod,
+        "krux": krux_pkg,
+        "krux.display": display_mod,
+        "krux.hashes": hashes_mod,
+        "krux.kef": kef_mod,
+        "krux.pages": pages_mod,
+        "krux.pages.capture_entropy": cap_mod,
+        "krux.pages.file_manager": fm_mod,
+        "krux.pages.qr_capture": qr_cap_mod,
+        "krux.qr": qr_mod,
+        "krux.sd_card": sd_mod,
+        "krux.themes": themes_mod,
+        "krux.wdt": wdt_mod,
+    }
+    for name, mod in stub_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "shrincs_hw.app", raising=False)
+    app_mod = importlib.import_module("shrincs_hw.app")
+    return app_mod, _FakeMenu, _FakeCam, _FakeFileManager, _FakeSDHandler
+
+
+class _FakeClock:
+    TICKS_MOD = 1 << 30
+    TICKS_HALF = 1 << 29
+
+    def __init__(self, start=0):
+        self.now = start & (self.TICKS_MOD - 1)
+
+    def advance(self, delta_ms):
+        self.now = (self.now + delta_ms) & (self.TICKS_MOD - 1)
+
+    def ticks_ms(self):
+        return self.now
+
+    def ticks_diff(self, end, start):
+        return ((end - start + self.TICKS_HALF) % self.TICKS_MOD) - self.TICKS_HALF
+
+
+class _FakeCtx:
+    def __init__(self):
+        self.screens = []
+        self.wait_calls = 0
+        self.display = self
+        self.input = self
+
+    def clear(self):
+        pass
+
+    def height(self):
+        return 320
+
+    def draw_centered_text(self, text, color=None):
+        self.screens.append((text, color))
+
+    def draw_hcentered_text(self, text, y):
+        self.screens.append((text, None))
+
+    def wait_for_button(self):
+        self.wait_calls += 1
+        return 0
+
+
+def test_format_elapsed_ms_formatting_and_clamp(monkeypatch):
+    import types
+
+    clock = _FakeClock()
+    shrincs_stub = types.SimpleNamespace(MAX_LEAVES=256)
+    app_mod, *_ = _load_hw_app(monkeypatch, clock, shrincs_stub)
+
+    assert app_mod.format_elapsed_ms(-5) == "0 ms"
+    assert app_mod.format_elapsed_ms(0) == "0 ms"
+    assert app_mod.format_elapsed_ms(85) == "85 ms"
+    assert app_mod.format_elapsed_ms(999) == "999 ms"
+    assert app_mod.format_elapsed_ms(1000) == "1.000 s"
+    assert app_mod.format_elapsed_ms(4230) == "4.230 s"
+    assert app_mod.format_elapsed_ms(58005) == "58.005 s"
+
+
+def test_sign_flow_times_pure_shrincs_and_displays_on_screen(tmp_path, monkeypatch):
+    import json
+    import types
+
+    # Start near 30-bit ticks_ms wraparound to verify ticks_diff safety.
+    clock = _FakeClock(start=(1 << 30) - 50)
+    pubkey = b"\x11" * 48
+    seckey = b"\x22" * 82
+
+    def fake_sign(*args):
+        clock.advance(4230)
+        return b"\xaa" * 660
+
+    def fake_verify(*args):
+        clock.advance(38)
+        return True
+
+    shrincs_stub = types.SimpleNamespace(
+        MAX_LEAVES=256,
+        sign=fake_sign,
+        verify=fake_verify,
+        clear_cache=lambda: None,
+    )
+    app_mod, fake_menu, _, _, fake_sd = _load_hw_app(monkeypatch, clock, shrincs_stub)
+    monkeypatch.setattr(app_mod, "FLASH_DIR", str(tmp_path))
+    hw_store.init_state(pubkey, _sha256, base_dir=str(tmp_path))
+
+    # Advance clock before signing to prove reserve_next_leaf time is excluded.
+    orig_reserve = app_mod.reserve_next_leaf
+
+    def slow_reserve(*args, **kwargs):
+        clock.advance(500)
+        return orig_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(app_mod, "reserve_next_leaf", slow_reserve)
+
+    ctx = _FakeCtx()
+    session = app_mod.ShrincsSession(seckey, pubkey, b"", b"", restored_backup=False)
+    page = app_mod.ShrincsHomePage(ctx, session)
+    monkeypatch.setattr(page, "_acquire_message", lambda: b"hello k210")
+
+    fake_sd.written = {}
+    fake_menu.next_choices = [2, 3]  # Save to SD card, then Done
+    page._sign_flow(hybrid=False)
+
+    assert ctx.wait_calls == 1
+    timed_screen, timed_color = ctx.screens[-1]
+    assert timed_color == 2  # theme.go_color
+    assert "Signed (Stateful #0)" in timed_screen
+    assert "Sign: 4.230 s" in timed_screen
+    assert "Verify: 38 ms" in timed_screen
+    assert "Press to continue" in timed_screen
+
+    json_files = [k for k in fake_sd.written if k.endswith(".json")]
+    assert len(json_files) == 1
+    meta = json.loads(fake_sd.written[json_files[0]])
+    assert meta["shrincs_sign_ms"] == 4230
+    assert meta["p521_sign_ms"] == 0
+    assert meta["sign_total_ms"] == 4230
+    assert meta["self_verify_ms"] == 38
+
+
+def test_sign_flow_times_hybrid_shrincs_and_p521_separately(tmp_path, monkeypatch):
+    import json
+    import types
+
+    clock = _FakeClock(start=1000)
+    pubkey = b"\x11" * 48
+    seckey = b"\x22" * 82
+    p521_priv = b"\x33" * 66
+    p521_pub = b"\x04" + b"\x44" * 132
+
+    def fake_sign(*args):
+        clock.advance(124)
+        return b"\xaa" * 660
+
+    def fake_p521_sign(*args):
+        clock.advance(1840)
+        return b"\xbb" * 132
+
+    def fake_verify(*args):
+        clock.advance(40)
+        return True
+
+    def fake_p521_verify(*args):
+        clock.advance(2070)
+        return True
+
+    shrincs_stub = types.SimpleNamespace(
+        MAX_LEAVES=256,
+        sign=fake_sign,
+        p521_sign=fake_p521_sign,
+        verify=fake_verify,
+        p521_verify=fake_p521_verify,
+        clear_cache=lambda: None,
+    )
+    app_mod, fake_menu, _, _, fake_sd = _load_hw_app(monkeypatch, clock, shrincs_stub)
+    monkeypatch.setattr(app_mod, "FLASH_DIR", str(tmp_path))
+    hw_store.init_state(pubkey, _sha256, base_dir=str(tmp_path))
+
+    ctx = _FakeCtx()
+    session = app_mod.ShrincsSession(
+        seckey, pubkey, p521_priv, p521_pub, restored_backup=False
+    )
+    page = app_mod.ShrincsHomePage(ctx, session)
+    monkeypatch.setattr(page, "_acquire_message", lambda: b"hybrid payload")
+
+    fake_sd.written = {}
+    fake_menu.next_choices = [2, 3]  # Save to SD card, then Done
+    page._sign_flow(hybrid=True)
+
+    assert ctx.wait_calls == 1
+    timed_screen, _ = ctx.screens[-1]
+    assert "SHRINCS: 124 ms" in timed_screen
+    assert "P-521: 1.840 s" in timed_screen
+    assert "Total: 1.964 s" in timed_screen
+    assert "Verify: 2.110 s" in timed_screen
+
+    json_files = [k for k in fake_sd.written if k.endswith(".json")]
+    meta = json.loads(fake_sd.written[json_files[0]])
+    assert meta["shrincs_sign_ms"] == 124
+    assert meta["p521_sign_ms"] == 1840
+    assert meta["sign_total_ms"] == 1964
+    assert meta["self_verify_ms"] == 2110
+
+
+def test_create_key_and_verify_flow_display_elapsed_time(tmp_path, monkeypatch):
+    import types
+
+    clock = _FakeClock(start=500)
+    pubkey = b"\x55" * 48
+    seckey = b"\x66" * 82
+    p521_priv = b"\x77" * 66
+    p521_pub = b"\x04" + b"\x88" * 132
+
+    def fake_keygen(*args):
+        clock.advance(4150)
+        return (seckey, pubkey, p521_priv, p521_pub, True)
+
+    def fake_verify(*args):
+        clock.advance(912)
+        return True
+
+    shrincs_stub = types.SimpleNamespace(
+        SEED_BYTES=48,
+        FXMSS_SHAPE_BALANCED=1,
+        FXMSS_DEPTH=8,
+        MAX_LEAVES=256,
+        hkdf_sha256=_hkdf,
+        keygen=fake_keygen,
+        verify=fake_verify,
+        clear_cache=lambda: None,
+    )
+    app_mod, fake_menu, fake_cam, fake_fm, _ = _load_hw_app(
+        monkeypatch, clock, shrincs_stub
+    )
+    monkeypatch.setattr(app_mod, "FLASH_DIR", str(tmp_path))
+
+    # 1. Keygen displays elapsed time and waits for button
+    ctx = _FakeCtx()
+    fake_cam.frames = [b"\x01" * 32, b"\x02" * 32]
+    login = app_mod.ShrincsLoginPage(ctx)
+    login.create_key()
+    assert ctx.wait_calls == 2  # intro prompt + key ready timing screen
+    keygen_screen, keygen_color = ctx.screens[-1]
+    assert keygen_color == 2
+    assert "Keygen: 4.150 s" in keygen_screen
+    assert "Press to continue" in keygen_screen
+
+    # 2. Verify displays elapsed time and waits for button
+    msg = b"verify me"
+    env_bytes = hw_env.encode_envelope(
+        hw_env.MODE_SHRINCS_STATELESS,
+        pubkey,
+        hw_env.PURE_SHRINCS_CTX,
+        _sha256(msg),
+        b"\xee" * 5777,
+    )
+    env_path = tmp_path / "sig.ksh"
+    msg_path = tmp_path / "sig.msg"
+    env_path.write_bytes(env_bytes)
+    msg_path.write_bytes(msg)
+
+    fake_menu.next_choices = [1]  # Verify from SD
+    fake_fm.next_paths = [str(env_path)]
+    login._verify_signature_flow()
+    assert ctx.wait_calls == 3
+    verify_screen, verify_color = ctx.screens[-1]
+    assert verify_color == 2
+    assert "SHRINCS VALID" in verify_screen
+    assert "Verify: 912 ms" in verify_screen
+    assert "Press to continue" in verify_screen

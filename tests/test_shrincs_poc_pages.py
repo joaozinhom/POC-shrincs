@@ -245,6 +245,12 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     assert len(app.key_pubkey) == 48
     assert len(app.key_p521_pub) == 133
     assert app.key_bxmss8_cache is not None and len(app.key_bxmss8_cache) == 511 * 16
+    keygen_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Key Ready (256 leaves)" in keygen_text
+    assert f"FP: {app.key_fingerprint.hex()[:16]}" in keygen_text
+    assert "Keygen: " in keygen_text
+    assert "Press to continue" in keygen_text
+    assert "RV64 inst" not in keygen_text
 
     # 1b. Public key screen -> displays fingerprints, writes SD pubkey files, draws QR
     assert app.show_public_key() == 0
@@ -265,6 +271,17 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     assert len(env.shrincs_sig) == 660
     assert env.p521_sig is None
     assert len(encode_animated_ur_parts(env.shrincs_sig)) >= 3
+    sign_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Signed (Stateful #0)" in sign_text
+    assert "Sig: 660 B" in sign_text
+    assert "Sign: " in sign_text
+    assert "Verify: " in sign_text
+    assert "Press to continue" in sign_text
+    sign_meta = __import__("json").loads(
+        app.last_exported_envelope_path.with_suffix(".json").read_text(encoding="utf-8")
+    )
+    for key in ("shrincs_sign_ms", "p521_sign_ms", "sign_total_ms", "self_verify_ms"):
+        assert key in sign_meta and isinstance(sign_meta[key], int)
 
     # 4. Sign hybrid SHRINCS + P-521 overflow payload (stateful leaf 1)
     app._sign_hybrid = True
@@ -273,11 +290,22 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     hyb_env = decode_envelope(app.last_exported_envelope_path.read_bytes())
     assert len(hyb_env.shrincs_sig) == 660
     assert hyb_env.p521_sig is not None and len(hyb_env.p521_sig) == 132
+    hyb_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Signed (Stateful #1)" in hyb_text
+    assert "Sig: 660 B + P-521" in hyb_text
+    assert "SHRINCS: " in hyb_text
+    assert "P-521: " in hyb_text
+    assert "Total: " in hyb_text
+    assert "Verify: " in hyb_text
+    assert "Press to continue" in hyb_text
 
     # 5. Verify hybrid signature
     assert app.verify_signature() == 0
     last_text = app.ctx.display.draw_centered_text.call_args[0][0]
-    assert "Verify: VALID" in last_text
+    assert "HYBRID VALID" in last_text
+    assert "Sig: 660 B" in last_text
+    assert "Verify: " in last_text
+    assert "Press to continue" in last_text
 
     # 6. Restore from KEF backup -> MUST start stateless-only per spec!
     assert app.load_key() == 1
@@ -290,7 +318,8 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     app.last_message_bytes = b""
     assert app.verify_signature() == 0
     last_text = app.ctx.display.draw_centered_text.call_args[0][0]
-    assert "Verify: VALID" in last_text
+    assert "HYBRID VALID" in last_text
+    assert "Verify: " in last_text
 
 
 def test_display_clear_fills_surface_synchronously_without_async_lcd_event(mocker):
