@@ -48,6 +48,9 @@ def test_pure_shrincs_and_standalone_p521_parity_between_k210_and_host_c(tmp_pat
     assert emu_pure.seckey == nat_pure.seckey
     assert emu_pure.pubkey == nat_pure.pubkey
     assert emu_pure.bxmss8_cache == nat_pure.bxmss8_cache
+    assert emu_pure.sl_top_cache is not None
+    assert emu_pure.sl_top_cache == nat_pure.sl_top_cache
+    assert len(emu_pure.sl_top_cache) == 1023 * 16
     assert emu_pure.p521_priv == b"" and nat_pure.p521_priv == b""
     assert emu_pure.p521_pub == b"" and nat_pure.p521_pub == b""
     assert emu_pure.minstret > 0
@@ -95,8 +98,10 @@ def test_benchmark_runner_host_all_and_pure_shrincs_scopes(tmp_path, capsys):
         "hkdf_seed",
         "shrincs_keygen_pure",
         "shrincs_derive_pk",
+        "shrincs_build_sl_cache",
         "shrincs_sign_sf_cached",
         "shrincs_sign_sf_uncached",
+        "shrincs_sign_sl_cached",
         "shrincs_sign_sl",
         "shrincs_verify_sf",
         "shrincs_verify_sl",
@@ -119,6 +124,7 @@ def test_benchmark_runner_host_all_and_pure_shrincs_scopes(tmp_path, capsys):
     assert (
         rows["shrincs_sign_sf_cached"]["host_ms"]
         < rows["shrincs_sign_sf_uncached"]["host_ms"]
+        < rows["shrincs_sign_sl_cached"]["host_ms"]
         < rows["shrincs_sign_sl"]["host_ms"]
     )
     assert rows["shrincs_verify_sf"]["host_ms"] < rows["shrincs_verify_sl"]["host_ms"]
@@ -136,8 +142,10 @@ def test_benchmark_runner_host_all_and_pure_shrincs_scopes(tmp_path, capsys):
     assert pure_keys == {
         "shrincs_keygen_pure",
         "shrincs_derive_pk",
+        "shrincs_build_sl_cache",
         "shrincs_sign_sf_cached",
         "shrincs_sign_sf_uncached",
+        "shrincs_sign_sl_cached",
         "shrincs_sign_sl",
         "shrincs_verify_sf",
         "shrincs_verify_sl",
@@ -164,8 +172,10 @@ def test_benchmark_runner_k210_pure_shrincs_stateful_vs_stateless(tmp_path, caps
     assert set(rows) == {
         "shrincs_keygen_pure",
         "shrincs_derive_pk",
+        "shrincs_build_sl_cache",
         "shrincs_sign_sf_cached",
         "shrincs_sign_sf_uncached",
+        "shrincs_sign_sl_cached",
         "shrincs_sign_sl",
         "shrincs_verify_sf",
         "shrincs_verify_sl",
@@ -173,11 +183,13 @@ def test_benchmark_runner_k210_pure_shrincs_stateful_vs_stateless(tmp_path, caps
     assert (
         rows["shrincs_sign_sf_cached"]["k210_minstret"]
         < rows["shrincs_sign_sf_uncached"]["k210_minstret"]
+        < rows["shrincs_sign_sl_cached"]["k210_minstret"]
         < rows["shrincs_sign_sl"]["k210_minstret"]
     )
     assert (
         rows["shrincs_sign_sf_cached"]["k210_sha_compressions"]
         < rows["shrincs_sign_sf_uncached"]["k210_sha_compressions"]
+        < rows["shrincs_sign_sl_cached"]["k210_sha_compressions"]
         < rows["shrincs_sign_sl"]["k210_sha_compressions"]
     )
     assert (

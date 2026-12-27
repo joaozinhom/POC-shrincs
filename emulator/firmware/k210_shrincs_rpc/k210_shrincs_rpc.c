@@ -84,6 +84,7 @@
 #define OP_P521_KEYGEN      11u
 #define OP_P521_SIGN        12u
 #define OP_P521_VERIFY      13u
+#define OP_BUILD_SL_CACHE   14u
 
 #define KEYGEN_FLAG_PURE_SHRINCS   (1u << 0)
 #define KEYGEN_FLAG_INIT_FLASH     (1u << 1)
@@ -92,6 +93,7 @@
 #define SIGN_FLAG_FLASH_STORE_SIGN (1u << 1)
 #define SIGN_FLAG_HAS_OPT_RAND     (1u << 2)
 #define SIGN_FLAG_HAS_BXMSS8_CACHE (1u << 3)
+#define SIGN_FLAG_HAS_SL_TOP_CACHE (1u << 4)
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -542,6 +544,7 @@ static void flash_state_commit(const uint8_t pubkey[48], uint64_t next_counter) 
 /* ==================== Static scratch (zero heap) ==================== */
 
 static shrincs_bxmss8_cache_t g_bxmss8_cache;
+static shrincs_sl_top_cache_t g_sl_top_cache;
 
 static uint32_t load_le32(const uint8_t *p) {
     return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) |
@@ -626,13 +629,15 @@ int main(void) {
             uint8_t *p521_priv = out + 130;         /* [130..195] 66B */
             uint8_t *p521_pub = out + 196;          /* [196..328] 133B */
             uint8_t *fp_out = out + 329;            /* [329..360] 32B */
-            uint8_t *cache_out = out + 361;         /* optional 8176B BXMSS-8 nodes */
+            uint8_t *cache_out = out + 361;         /* optional 8176B BXMSS-8 + 16368B SL top */
 
             memset(&g_bxmss8_cache, 0, sizeof(g_bxmss8_cache));
+            memset(&g_sl_top_cache, 0, sizeof(g_sl_top_cache));
             rpc_progress_cb(NULL, "SL_XMSS", 0, 512);
             status = shrincs_keygen(
                 &hw_hash, seed, shape, depth, sk_out, pk_out,
-                (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u) ? &g_bxmss8_cache : NULL
+                (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u) ? &g_bxmss8_cache : NULL,
+                &g_sl_top_cache
             );
             if (status == 0) {
                 if (flags & KEYGEN_FLAG_PURE_SHRINCS) {
@@ -645,6 +650,7 @@ int main(void) {
                 }
             }
             if (status == 0) {
+                size_t extra_len = 0u;
                 k210_sha256_one_shot(NULL, pk_out, 48, fp_out);
                 if (!(flags & KEYGEN_FLAG_PURE_SHRINCS) || (flags & KEYGEN_FLAG_INIT_FLASH)) {
                     /* Initialize Store-then-Sign state counter = 0 on SPI3 W25Q128 flash */
@@ -652,13 +658,20 @@ int main(void) {
                     rpc_progress_cb(NULL, "FLASH_INIT", 1, 1);
                 }
                 if (g_bxmss8_cache.valid) {
-                    memcpy(cache_out, g_bxmss8_cache.nodes, sizeof(g_bxmss8_cache.nodes));
-                    resp->out_len = 361u + (uint32_t)sizeof(g_bxmss8_cache.nodes);
-                    resp->aux0 = 1u; /* cache present */
+                    memcpy(cache_out + extra_len, g_bxmss8_cache.nodes, sizeof(g_bxmss8_cache.nodes));
+                    extra_len += sizeof(g_bxmss8_cache.nodes);
+                    resp->aux0 = 1u; /* bxmss8 cache present */
                 } else {
-                    resp->out_len = 361u;
                     resp->aux0 = 0u;
                 }
+                if (g_sl_top_cache.valid) {
+                    memcpy(cache_out + extra_len, g_sl_top_cache.nodes, sizeof(g_sl_top_cache.nodes));
+                    extra_len += sizeof(g_sl_top_cache.nodes);
+                    resp->aux1 = 1u; /* sl_top cache present */
+                } else {
+                    resp->aux1 = 0u;
+                }
+                resp->out_len = (uint32_t)(361u + extra_len);
             }
         }
     } else if (op == OP_SIGN_SHRINCS || op == OP_SIGN_HYBRID_P521) {
@@ -689,22 +702,33 @@ int main(void) {
             uint64_t effective_ctr = req_ctr;
             uint64_t persisted_ctr = 0;
             const shrincs_bxmss8_cache_t *cache_arg = NULL;
+            const shrincs_sl_top_cache_t *sl_cache_arg = NULL;
+            uint32_t sf_cache_bytes = (flags & SIGN_FLAG_HAS_BXMSS8_CACHE) ? (uint32_t)sizeof(g_bxmss8_cache.nodes) : 0u;
+            uint32_t sl_cache_bytes = (flags & SIGN_FLAG_HAS_SL_TOP_CACHE) ? (uint32_t)sizeof(g_sl_top_cache.nodes) : 0u;
+            uint64_t total_req = 313ull + (uint64_t)ctx_len + (uint64_t)msg_len +
+                                 (uint64_t)sf_cache_bytes + (uint64_t)sl_cache_bytes;
             size_t sig_len = 0;
 
-            if (!rpc_bounds_ok(in_len, 313u, ctx_len, msg_len, 0u)) {
+            if (total_req > (uint64_t)in_len) {
                 status = SHRINCS_ERR_INVALID_ARG;
                 goto rpc_done;
             }
 
             shrincs_pubkey_from_seckey(sk, pk);
 
-            if ((flags & SIGN_FLAG_HAS_BXMSS8_CACHE) &&
-                rpc_bounds_ok(in_len, 313u, ctx_len, msg_len, (uint32_t)sizeof(g_bxmss8_cache.nodes))) {
+            if (sf_cache_bytes > 0u) {
                 g_bxmss8_cache.valid = 1;
                 memcpy(g_bxmss8_cache.pk_seed, pk, 16);
                 memcpy(g_bxmss8_cache.sf_root, pk + 32, 16);
                 memcpy(g_bxmss8_cache.nodes, cache_ptr, sizeof(g_bxmss8_cache.nodes));
                 cache_arg = &g_bxmss8_cache;
+            }
+            if (sl_cache_bytes > 0u) {
+                g_sl_top_cache.valid = 1;
+                memcpy(g_sl_top_cache.pk_seed, pk, 16);
+                memcpy(g_sl_top_cache.sl_root, pk + 16, 16);
+                memcpy(g_sl_top_cache.nodes, cache_ptr + sf_cache_bytes, sizeof(g_sl_top_cache.nodes));
+                sl_cache_arg = &g_sl_top_cache;
             }
 
             /*
@@ -732,7 +756,7 @@ int main(void) {
             rpc_progress_cb(NULL, use_ctr ? "WOTS_C" : "FORS", 0, use_ctr ? 1u : 10u);
             status = shrincs_sign(
                 &hw_hash, msg_ptr, msg_len, ctx_ptr, ctx_len,
-                sk, use_ctr, effective_ctr, opt_rand, cache_arg,
+                sk, use_ctr, effective_ctr, opt_rand, cache_arg, sl_cache_arg,
                 out + 4, SHRINCS_SL_SIG_BYTES, &sig_len
             );
             if (status == 0) {
@@ -970,6 +994,19 @@ int main(void) {
                 rpc_progress_cb(NULL, "VERIFY_P521", 1, 1);
                 status = (v < 0) ? v : 0;
                 resp->aux0 = (v == 1) ? 1u : 0u;
+            }
+        }
+    } else if (op == OP_BUILD_SL_CACHE) {
+        /* Input: seckey[82]; Output: sl_top_cache.nodes[16368] */
+        if (in_len >= SHRINCS_SECKEY_BYTES) {
+            memset(&g_bxmss8_cache, 0, sizeof(g_bxmss8_cache));
+            memset(&g_sl_top_cache, 0, sizeof(g_sl_top_cache));
+            rpc_progress_cb(NULL, "SL_XMSS", 0, 512);
+            status = shrincs_build_sl_top_cache(&hw_hash, in, &g_sl_top_cache);
+            if (status == 0 && g_sl_top_cache.valid) {
+                memcpy(out, g_sl_top_cache.nodes, sizeof(g_sl_top_cache.nodes));
+                resp->out_len = (uint32_t)sizeof(g_sl_top_cache.nodes);
+                resp->aux0 = 1u;
             }
         }
     }

@@ -43,6 +43,7 @@ OP_NAMES = {
     11: "OP_P521_KEYGEN",
     12: "OP_P521_SIGN",
     13: "OP_P521_VERIFY",
+    14: "OP_BUILD_SL_CACHE",
 }
 
 
@@ -128,6 +129,9 @@ def compute_stage_percent(op: int, stage: str, done: int, total: int) -> int:
         OP_P521_VERIFY: {
             "VERIFY_P521": (10, 98),
         },
+        OP_BUILD_SL_CACHE: {
+            "SL_XMSS": (5, 98),
+        },
     }
     lo, hi = ranges.get(op, {}).get(stage, (10, 95))
     return int(round(lo + (hi - lo) * frac))
@@ -181,6 +185,7 @@ OP_SHRINCS_PUBKEY = 10
 OP_P521_KEYGEN = 11
 OP_P521_SIGN = 12
 OP_P521_VERIFY = 13
+OP_BUILD_SL_CACHE = 14
 
 KEYGEN_FLAG_PURE_SHRINCS = 1 << 0
 KEYGEN_FLAG_INIT_FLASH = 1 << 1
@@ -189,11 +194,13 @@ SIGN_FLAG_USE_STATE_CTR = 1 << 0
 SIGN_FLAG_FLASH_STORE_SIGN = 1 << 1
 SIGN_FLAG_HAS_OPT_RAND = 1 << 2
 SIGN_FLAG_HAS_BXMSS8_CACHE = 1 << 3
+SIGN_FLAG_HAS_SL_TOP_CACHE = 1 << 4
 
 POC_FXMSS_SHAPE_BALANCED = 1
 POC_FXMSS_DEPTH = 8
 POC_FXMSS_MAX_LEAVES = 256
 BXMSS8_CACHE_BYTES = 511 * 16
+SL_TOP_CACHE_BYTES = 1023 * 16
 
 
 @dataclass
@@ -204,6 +211,15 @@ class KeygenResult:
     p521_pub: bytes
     fingerprint: bytes
     bxmss8_cache: bytes | None
+    backend: str
+    minstret: int = 0
+    sha256_stats: str = ""
+    sl_top_cache: bytes | None = None
+
+
+@dataclass
+class SlCacheResult:
+    sl_top_cache: bytes
     backend: str
     minstret: int = 0
     sha256_stats: str = ""
@@ -523,14 +539,21 @@ class K210EmulatorBridge:
             OP_KEYGEN,
             payload,
             flags=flags,
-            resp_dump_bytes=12288,
+            resp_dump_bytes=28672,
             virtual_run="00:00:20",
             persist_flash=should_init_flash,
             progress_cb=progress_cb,
         )
         if status != 0:
             raise DeviceBridgeError(f"K210 keygen failed: status={status}")
-        cache = out[361 : 361 + BXMSS8_CACHE_BYTES] if aux[0] == 1 else None
+        offset = 361
+        cache = None
+        if aux[0] == 1:
+            cache = out[offset : offset + BXMSS8_CACHE_BYTES]
+            offset += BXMSS8_CACHE_BYTES
+        sl_cache = None
+        if aux[1] == 1:
+            sl_cache = out[offset : offset + SL_TOP_CACHE_BYTES]
         return KeygenResult(
             seckey=out[0:82],
             pubkey=out[82:130],
@@ -538,6 +561,32 @@ class K210EmulatorBridge:
             p521_pub=out[196:329] if include_p521 else b"",
             fingerprint=out[329:361],
             bxmss8_cache=cache,
+            backend=self.backend_name,
+            minstret=minstret,
+            sha256_stats=sha_stats,
+            sl_top_cache=sl_cache,
+        )
+
+    def build_sl_top_cache(
+        self,
+        seckey: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> SlCacheResult:
+        if len(seckey) != 82:
+            raise ValueError("SHRINCS secret key must be exactly 82 bytes")
+        status, minstret, aux, out, sha_stats, _ = self._call_rpc(
+            OP_BUILD_SL_CACHE,
+            seckey,
+            resp_dump_bytes=20480,
+            virtual_run="00:00:15",
+            progress_cb=progress_cb,
+        )
+        if status != 0 or aux[0] != 1 or len(out) != SL_TOP_CACHE_BYTES:
+            raise DeviceBridgeError(
+                f"K210 build_sl_top_cache failed: status={status} len={len(out)}"
+            )
+        return SlCacheResult(
+            sl_top_cache=out,
             backend=self.backend_name,
             minstret=minstret,
             sha256_stats=sha_stats,
@@ -571,6 +620,7 @@ class K210EmulatorBridge:
         state_ctr: int,
         opt_rand: bytes | None,
         bxmss8_cache: bytes | None,
+        sl_top_cache: bytes | None = None,
         p521_priv: bytes = b"\x00" * 66,
         p521_pub: bytes = b"\x00" * 133,
         progress_cb: ProgressCallback | None = None,
@@ -585,6 +635,8 @@ class K210EmulatorBridge:
             raise ValueError("opt_rand must be exactly 16 bytes")
         if bxmss8_cache is not None and len(bxmss8_cache) != BXMSS8_CACHE_BYTES:
             raise ValueError(f"bxmss8_cache must be exactly {BXMSS8_CACHE_BYTES} bytes")
+        if sl_top_cache is not None and len(sl_top_cache) != SL_TOP_CACHE_BYTES:
+            raise ValueError(f"sl_top_cache must be exactly {SL_TOP_CACHE_BYTES} bytes")
         flags = 0
         if use_stateful:
             flags |= SIGN_FLAG_USE_STATE_CTR
@@ -594,6 +646,8 @@ class K210EmulatorBridge:
             flags |= SIGN_FLAG_HAS_OPT_RAND
         if bxmss8_cache is not None:
             flags |= SIGN_FLAG_HAS_BXMSS8_CACHE
+        if sl_top_cache is not None:
+            flags |= SIGN_FLAG_HAS_SL_TOP_CACHE
 
         opt_bytes = opt_rand if opt_rand is not None else b"\x00" * 16
         payload = (
@@ -606,6 +660,7 @@ class K210EmulatorBridge:
             + ctx
             + message
             + (bxmss8_cache if (flags & SIGN_FLAG_HAS_BXMSS8_CACHE) else b"")
+            + (sl_top_cache if (flags & SIGN_FLAG_HAS_SL_TOP_CACHE) else b"")
         )
         # Stateless SLH-DSA takes ~35-45 virtual seconds; cached stateful <0.2s
         vtime = (
@@ -686,6 +741,7 @@ class K210EmulatorBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         return self._sign_common(
@@ -698,6 +754,7 @@ class K210EmulatorBridge:
             state_ctr,
             opt_rand,
             bxmss8_cache,
+            sl_top_cache=sl_top_cache,
             progress_cb=progress_cb,
         )
 
@@ -713,6 +770,7 @@ class K210EmulatorBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         return self._sign_common(
@@ -725,6 +783,7 @@ class K210EmulatorBridge:
             state_ctr,
             opt_rand,
             bxmss8_cache,
+            sl_top_cache=sl_top_cache,
             p521_priv=p521_priv,
             p521_pub=p521_pub,
             progress_cb=progress_cb,
@@ -1034,6 +1093,15 @@ class _Bxmss8CacheC(ctypes.Structure):
     ]
 
 
+class _SlTopCacheC(ctypes.Structure):
+    _fields_ = [
+        ("valid", ctypes.c_uint8),
+        ("pk_seed", ctypes.c_uint8 * 16),
+        ("sl_root", ctypes.c_uint8 * 16),
+        ("nodes", ctypes.c_uint8 * SL_TOP_CACHE_BYTES),
+    ]
+
+
 class NativeCBridge:
     """Host C bridge compiling the identical src/shrincs_core/*.c via ctypes."""
 
@@ -1101,8 +1169,16 @@ class NativeCBridge:
             ctypes.c_char_p,
             ctypes.c_char_p,
             ctypes.POINTER(_Bxmss8CacheC),
+            ctypes.POINTER(_SlTopCacheC),
         ]
         lib.shrincs_keygen.restype = ctypes.c_int
+
+        lib.shrincs_build_sl_top_cache.argtypes = [
+            ctypes.POINTER(_HashBackendC),
+            ctypes.c_char_p,
+            ctypes.POINTER(_SlTopCacheC),
+        ]
+        lib.shrincs_build_sl_top_cache.restype = ctypes.c_int
 
         lib.shrincs_sign.argtypes = [
             ctypes.POINTER(_HashBackendC),
@@ -1115,6 +1191,7 @@ class NativeCBridge:
             ctypes.c_uint64,
             ctypes.c_char_p,
             ctypes.POINTER(_Bxmss8CacheC),
+            ctypes.POINTER(_SlTopCacheC),
             ctypes.c_char_p,
             ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_size_t),
@@ -1366,6 +1443,7 @@ class NativeCBridge:
         be = _HashBackendC()
         self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
         cache_c = _Bxmss8CacheC()
+        sl_cache_c = _SlTopCacheC()
         use_cache = tree_shape == POC_FXMSS_SHAPE_BALANCED and tree_depth == 8
         sk = ctypes.create_string_buffer(82)
         pk = ctypes.create_string_buffer(48)
@@ -1377,6 +1455,7 @@ class NativeCBridge:
             sk,
             pk,
             ctypes.byref(cache_c) if use_cache else None,
+            ctypes.byref(sl_cache_c),
         )
         if rc != 0:
             raise DeviceBridgeError(f"native C keygen failed: {rc}")
@@ -1397,6 +1476,7 @@ class NativeCBridge:
         cache_bytes = (
             bytes(cache_c.nodes) if (use_cache and cache_c.valid == 1) else None
         )
+        sl_cache_bytes = bytes(sl_cache_c.nodes) if sl_cache_c.valid == 1 else None
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
         return KeygenResult(
@@ -1406,6 +1486,31 @@ class NativeCBridge:
             p521_pub=p_pub_bytes,
             fingerprint=hashlib.sha256(pk.raw).digest(),
             bxmss8_cache=cache_bytes,
+            backend=self.backend_name,
+            sl_top_cache=sl_cache_bytes,
+        )
+
+    def build_sl_top_cache(
+        self,
+        seckey: bytes,
+        progress_cb: ProgressCallback | None = None,
+    ) -> SlCacheResult:
+        if len(seckey) != 82:
+            raise ValueError("SHRINCS secret key must be exactly 82 bytes")
+        if progress_cb is not None:
+            progress_cb(10, "SL_XMSS", "native C")
+        be = _HashBackendC()
+        self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+        sl_cache_c = _SlTopCacheC()
+        rc = self._lib.shrincs_build_sl_top_cache(
+            ctypes.byref(be), seckey, ctypes.byref(sl_cache_c)
+        )
+        if rc != 0 or sl_cache_c.valid != 1:
+            raise DeviceBridgeError(f"native C build_sl_top_cache failed: {rc}")
+        if progress_cb is not None:
+            progress_cb(100, "DONE", "native C")
+        return SlCacheResult(
+            sl_top_cache=bytes(sl_cache_c.nodes),
             backend=self.backend_name,
         )
 
@@ -1436,6 +1541,7 @@ class NativeCBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         if len(seckey) != 82:
@@ -1444,6 +1550,8 @@ class NativeCBridge:
             raise ValueError("opt_rand must be exactly 16 bytes")
         if bxmss8_cache is not None and len(bxmss8_cache) != BXMSS8_CACHE_BYTES:
             raise ValueError(f"bxmss8_cache must be exactly {BXMSS8_CACHE_BYTES} bytes")
+        if sl_top_cache is not None and len(sl_top_cache) != SL_TOP_CACHE_BYTES:
+            raise ValueError(f"sl_top_cache must be exactly {SL_TOP_CACHE_BYTES} bytes")
         if progress_cb is not None:
             progress_cb(20, "SIGN", "native C")
         pk = ctypes.create_string_buffer(48)
@@ -1472,14 +1580,25 @@ class NativeCBridge:
         sig = ctypes.create_string_buffer(5777)
         sig_len = ctypes.c_size_t(0)
         t_sign_start = time.monotonic()
-        if bxmss8_cache is not None and len(bxmss8_cache) == BXMSS8_CACHE_BYTES:
+        if bxmss8_cache is not None or sl_top_cache is not None:
             be = _HashBackendC()
             self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
-            cache_c = _Bxmss8CacheC()
-            cache_c.valid = 1
-            ctypes.memmove(cache_c.pk_seed, pk.raw[:16], 16)
-            ctypes.memmove(cache_c.sf_root, pk.raw[32:48], 16)
-            ctypes.memmove(cache_c.nodes, bxmss8_cache, BXMSS8_CACHE_BYTES)
+            sf_cache_ptr = None
+            sl_cache_ptr = None
+            if bxmss8_cache is not None:
+                cache_c = _Bxmss8CacheC()
+                cache_c.valid = 1
+                ctypes.memmove(cache_c.pk_seed, pk.raw[:16], 16)
+                ctypes.memmove(cache_c.sf_root, pk.raw[32:48], 16)
+                ctypes.memmove(cache_c.nodes, bxmss8_cache, BXMSS8_CACHE_BYTES)
+                sf_cache_ptr = ctypes.byref(cache_c)
+            if sl_top_cache is not None:
+                sl_cache_c = _SlTopCacheC()
+                sl_cache_c.valid = 1
+                ctypes.memmove(sl_cache_c.pk_seed, pk.raw[:16], 16)
+                ctypes.memmove(sl_cache_c.sl_root, pk.raw[16:32], 16)
+                ctypes.memmove(sl_cache_c.nodes, sl_top_cache, SL_TOP_CACHE_BYTES)
+                sl_cache_ptr = ctypes.byref(sl_cache_c)
             rc = self._lib.shrincs_sign(
                 ctypes.byref(be),
                 message,
@@ -1490,7 +1609,8 @@ class NativeCBridge:
                 1 if eff_use else 0,
                 eff_ctr,
                 opt_rand,
-                ctypes.byref(cache_c),
+                sf_cache_ptr,
+                sl_cache_ptr,
                 sig,
                 5777,
                 ctypes.byref(sig_len),
@@ -1546,6 +1666,7 @@ class NativeCBridge:
         state_ctr: int = 0,
         opt_rand: bytes | None = None,
         bxmss8_cache: bytes | None = None,
+        sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> SignResult:
         if len(p521_priv) != 66:
@@ -1561,6 +1682,7 @@ class NativeCBridge:
             state_ctr,
             opt_rand,
             bxmss8_cache,
+            sl_top_cache=sl_top_cache,
             progress_cb=progress_cb,
         )
         if progress_cb is not None:

@@ -278,6 +278,173 @@ def test_c_bxmss_depth8_poc_profile_stateful_660b_and_stateless_5777b_parity(
     assert _c_verify(shrincs_lib, msg, sl_hedged, ctx, c_pk) == 1
 
 
+def test_c_sl_top_tree_cache_matches_uncached_and_rejects_tampered_root(
+    shrincs_lib, ref_shrincs
+):
+    class _HashBackendC(ctypes.Structure):
+        _fields_ = [
+            ("user_ctx", ctypes.c_void_p),
+            ("hash_one_shot", ctypes.c_void_p),
+            ("hash_chunks", ctypes.c_void_p),
+        ]
+
+    class _Bxmss8CacheC(ctypes.Structure):
+        _fields_ = [
+            ("valid", ctypes.c_uint8),
+            ("pk_seed", ctypes.c_uint8 * 16),
+            ("sf_root", ctypes.c_uint8 * 16),
+            ("nodes", ctypes.c_uint8 * (511 * 16)),
+        ]
+
+    class _SlTopCacheC(ctypes.Structure):
+        _fields_ = [
+            ("valid", ctypes.c_uint8),
+            ("pk_seed", ctypes.c_uint8 * 16),
+            ("sl_root", ctypes.c_uint8 * 16),
+            ("nodes", ctypes.c_uint8 * (1023 * 16)),
+        ]
+
+    shrincs_lib.shrincs_hash_backend_sw_init.argtypes = [ctypes.POINTER(_HashBackendC)]
+    shrincs_lib.shrincs_hash_backend_sw_init.restype = None
+    shrincs_lib.shrincs_keygen.argtypes = [
+        ctypes.POINTER(_HashBackendC),
+        ctypes.c_char_p,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_Bxmss8CacheC),
+        ctypes.POINTER(_SlTopCacheC),
+    ]
+    shrincs_lib.shrincs_keygen.restype = ctypes.c_int
+    shrincs_lib.shrincs_build_sl_top_cache.argtypes = [
+        ctypes.POINTER(_HashBackendC),
+        ctypes.c_char_p,
+        ctypes.POINTER(_SlTopCacheC),
+    ]
+    shrincs_lib.shrincs_build_sl_top_cache.restype = ctypes.c_int
+    shrincs_lib.shrincs_sign.argtypes = [
+        ctypes.POINTER(_HashBackendC),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.POINTER(_Bxmss8CacheC),
+        ctypes.POINTER(_SlTopCacheC),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    shrincs_lib.shrincs_sign.restype = ctypes.c_int
+
+    be = _HashBackendC()
+    shrincs_lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+    seed = hashlib.sha512(b"krux-sl-top-cache-test-seed").digest()[:48]
+    sk = ctypes.create_string_buffer(82)
+    pk = ctypes.create_string_buffer(48)
+    sf_cache = _Bxmss8CacheC()
+    sl_cache = _SlTopCacheC()
+
+    rc = shrincs_lib.shrincs_keygen(
+        ctypes.byref(be),
+        seed,
+        1,
+        8,
+        sk,
+        pk,
+        ctypes.byref(sf_cache),
+        ctypes.byref(sl_cache),
+    )
+    assert rc == 0
+    assert sf_cache.valid == 1
+    assert sl_cache.valid == 1
+    assert bytes(sl_cache.nodes)[:16] == pk.raw[16:32]
+
+    # Recovery rebuild from seckey matches keygen's Layer-4 top-tree cache byte-for-byte
+    rebuilt = _SlTopCacheC()
+    assert (
+        shrincs_lib.shrincs_build_sl_top_cache(
+            ctypes.byref(be), sk.raw, ctypes.byref(rebuilt)
+        )
+        == 0
+    )
+    assert rebuilt.valid == 1
+    assert bytes(rebuilt.nodes) == bytes(sl_cache.nodes)
+
+    # Corrupted sl_root inside seckey must be rejected by build_sl_top_cache
+    bad_sk = bytearray(sk.raw)
+    bad_sk[48] ^= 0xFF
+    bad_cache = _SlTopCacheC()
+    assert (
+        shrincs_lib.shrincs_build_sl_top_cache(
+            ctypes.byref(be), bytes(bad_sk), ctypes.byref(bad_cache)
+        )
+        != 0
+    )
+    assert bad_cache.valid == 0
+
+    ctx = b"krux-shrincs-message-v1"
+    msg = b"stateless top-tree cache byte parity check"
+    for opt_rand in (None, bytes(range(16, 32))):
+        rc_u, sig_uncached = _c_sign(shrincs_lib, msg, ctx, sk.raw, None, opt_rand)
+        assert rc_u == 0
+        sig_buf = ctypes.create_string_buffer(5777)
+        sig_len = ctypes.c_size_t(0)
+        rc_c = shrincs_lib.shrincs_sign(
+            ctypes.byref(be),
+            msg,
+            len(msg),
+            ctx,
+            len(ctx),
+            sk.raw,
+            0,
+            0,
+            opt_rand,
+            None,
+            ctypes.byref(rebuilt),
+            sig_buf,
+            5777,
+            ctypes.byref(sig_len),
+        )
+        assert rc_c == 0
+        assert sig_buf.raw[: sig_len.value] == sig_uncached
+        assert (
+            ref_shrincs.shrincs_verify(msg, sig_buf.raw[: sig_len.value], ctx, pk.raw)
+            is True
+        )
+
+    # Tampered root in cache must be ignored (safe fallback to recomputation)
+    tampered = _SlTopCacheC()
+    ctypes.memmove(
+        ctypes.byref(tampered), ctypes.byref(sl_cache), ctypes.sizeof(_SlTopCacheC)
+    )
+    tampered.nodes[0] ^= 0x01
+    sig_buf = ctypes.create_string_buffer(5777)
+    sig_len = ctypes.c_size_t(0)
+    rc_fb = shrincs_lib.shrincs_sign(
+        ctypes.byref(be),
+        msg,
+        len(msg),
+        ctx,
+        len(ctx),
+        sk.raw,
+        0,
+        0,
+        None,
+        None,
+        ctypes.byref(tampered),
+        sig_buf,
+        5777,
+        ctypes.byref(sig_len),
+    )
+    assert rc_fb == 0
+    assert _c_verify(shrincs_lib, msg, sig_buf.raw[: sig_len.value], ctx, pk.raw) == 1
+
+
 def test_c_shrincs_rejects_depth_zero_and_oversized_context(shrincs_lib):
     seed = bytes(range(48))
     rc, _, _ = _c_keygen(shrincs_lib, seed, 1, 0)

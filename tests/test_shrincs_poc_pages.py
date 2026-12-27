@@ -228,6 +228,7 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     app.key_p521_pub = None
     app.key_fingerprint = None
     app.key_bxmss8_cache = None
+    app.key_sl_top_cache = None
     app.stateful_allowed = False
     app.leaf_counter = 0
     app._sign_hybrid = False
@@ -245,6 +246,8 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     assert len(app.key_pubkey) == 48
     assert len(app.key_p521_pub) == 133
     assert app.key_bxmss8_cache is not None and len(app.key_bxmss8_cache) == 511 * 16
+    assert app.key_sl_top_cache is not None and len(app.key_sl_top_cache) == 1023 * 16
+    expected_sl_cache = app.key_sl_top_cache
     keygen_text = app.ctx.display.draw_centered_text.call_args[0][0]
     assert "Key Ready (256 leaves)" in keygen_text
     assert f"FP: {app.key_fingerprint.hex()[:16]}" in keygen_text
@@ -307,10 +310,25 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     assert "Verify: " in last_text
     assert "Press to continue" in last_text
 
-    # 6. Restore from KEF backup -> MUST start stateless-only per spec!
+    # 6. Restore from KEF backup -> MUST start stateless-only and rebuild SL top-tree cache!
     assert app.load_key() == 1
     assert app.stateful_allowed is False
+    assert app.key_bxmss8_cache is None
+    assert app.key_sl_top_cache == expected_sl_cache
     assert app.key_p521_pub is not None and len(app.key_p521_pub) == 133
+    restore_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Loaded (STATELESS-ONLY)" in restore_text
+    assert f"FP: {app.key_fingerprint.hex()[:16]}" in restore_text
+    assert "SL Cache: " in restore_text
+    assert "Press to continue" in restore_text
+    assert "RV64 inst" not in restore_text
+
+    # 6b. Stateless sign after restore uses rebuilt SL cache and produces valid 5,777B signature
+    app._sign_hybrid = False
+    assert app.load_message_sd() == 0
+    sl_env = decode_envelope(app.last_exported_envelope_path.read_bytes())
+    assert len(sl_env.shrincs_sig) == 5777
+    assert sl_env.shrincs_sig[0] == 255
 
     # 7. Verify signature from Login (no secret key, no in-memory path) loads latest SD .ksh + .msg
     app.key_seckey = None
@@ -318,7 +336,8 @@ def test_simulator_app_end_to_end_flows_with_native_c_bridge(mocker, tmp_path):
     app.last_message_bytes = b""
     assert app.verify_signature() == 0
     last_text = app.ctx.display.draw_centered_text.call_args[0][0]
-    assert "HYBRID VALID" in last_text
+    assert "SHRINCS VALID" in last_text
+    assert "Sig: 5777 B" in last_text
     assert "Verify: " in last_text
 
 
@@ -471,6 +490,8 @@ def test_device_bridge_input_validation_and_native_hkdf_uses_c_core(tmp_path):
         with pytest.raises(ValueError):
             br.sign_shrincs(b"\x00" * 82, b"msg", bxmss8_cache=b"short")
         with pytest.raises(ValueError):
+            br.sign_shrincs(b"\x00" * 82, b"msg", sl_top_cache=b"short")
+        with pytest.raises(ValueError):
             br.verify_shrincs(b"short", b"msg", b"\xff" + b"\x00" * 5776)
         with pytest.raises(ValueError):
             br.verify_hybrid_p521(
@@ -527,6 +548,7 @@ def test_simulator_stateless_sd_stem_and_verify_hash_mismatch(mocker, tmp_path):
     app.key_p521_pub = None
     app.key_fingerprint = None
     app.key_bxmss8_cache = None
+    app.key_sl_top_cache = None
     app.stateful_allowed = False
     app.leaf_counter = 0
     app._sign_hybrid = False

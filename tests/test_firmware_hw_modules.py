@@ -262,6 +262,8 @@ def test_firmware_micropython_syntax_and_nixos_portability_guardrails():
     assert "K210_SHA256_MAX_HW_BYTES" in mod_c
     assert "shrincs_memzero" in mod_c
     assert "MP_REGISTER_MODULE(MP_QSTR_shrincs" in mod_c
+    assert "g_sl_top_cache" in mod_c
+    assert "MP_QSTR_build_sl_cache" in mod_c
 
     # NixOS portability: no /bin/bash shebangs or hardcoded /Users/ paths in shell scripts or Makefiles
     shell_scripts = list((ROOT / "emulator/tests").glob("run_*.sh")) + [
@@ -676,3 +678,61 @@ def test_create_key_and_verify_flow_display_elapsed_time(tmp_path, monkeypatch):
     assert "SHRINCS VALID" in verify_screen
     assert "Verify: 912 ms" in verify_screen
     assert "Press to continue" in verify_screen
+
+
+def test_load_key_rebuilds_sl_top_cache_keeps_stateless_only_and_displays_elapsed_time(
+    tmp_path, monkeypatch
+):
+    import types
+
+    clock = _FakeClock(start=200)
+    pubkey = b"\x55" * 48
+    seckey = b"\x66" * 82
+    p521_priv = b"\x77" * 66
+    p521_pub = b"\x04" + b"\x88" * 132
+    cache_calls = []
+
+    def fake_build_sl_cache(sk, progress_cb=None):
+        cache_calls.append((sk, callable(progress_cb)))
+        clock.advance(2740)
+        return True
+
+    shrincs_stub = types.SimpleNamespace(
+        MAX_LEAVES=256,
+        pubkey_from_seckey=lambda sk: pubkey,
+        p521_pubkey_from_priv=lambda priv: p521_pub,
+        build_sl_cache=fake_build_sl_cache,
+        clear_cache=lambda: None,
+    )
+    app_mod, fake_menu, _, fake_fm, _ = _load_hw_app(monkeypatch, clock, shrincs_stub)
+    kef_file = tmp_path / "backup.kef"
+    kef_file.write_bytes(b"fake-kef-envelope")
+
+    class _FakeKefCipher:
+        def __init__(self, pin, id_bytes, iterations):
+            pass
+
+        def decrypt(self, payload, version):
+            return hw_store.pack_key_backup_plaintext(seckey, p521_priv)
+
+    monkeypatch.setattr(app_mod, "kef_unwrap", lambda _b: (b"id", 20, 100000, b"pay"))
+    monkeypatch.setattr(app_mod, "KefCipher", _FakeKefCipher)
+
+    ctx = _FakeCtx()
+    login = app_mod.ShrincsLoginPage(ctx)
+    monkeypatch.setattr(login, "_capture_pin", lambda _title: "1234")
+    fake_menu.next_choices = [1]  # Load KEF from SD
+    fake_fm.next_paths = [str(kef_file)]
+
+    rc = login.load_key()
+    assert rc == 1  # MENU_EXIT
+    assert login.session is not None
+    assert login.session.restored_backup is True
+    assert cache_calls == [(seckey, True)]
+    assert ctx.wait_calls == 1
+    load_screen, load_color = ctx.screens[-1]
+    assert load_color == 2  # theme.go_color
+    assert "Loaded (STATELESS-ONLY)" in load_screen
+    assert "FP: %s" % login.session.fp_hex[:16] in load_screen
+    assert "SL Cache: 2.740 s" in load_screen
+    assert "Press to continue" in load_screen

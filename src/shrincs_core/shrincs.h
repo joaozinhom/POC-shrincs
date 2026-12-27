@@ -66,6 +66,20 @@ typedef struct {
     uint8_t nodes[SHRINCS_BXMSS8_CACHE_NODES][16]; /* 1-indexed heap layout stored at [idx-1] */
 } shrincs_bxmss8_cache_t;
 
+/*
+ * Optional public Merkle tree cache for the stateless SLH-DSA top XMSS tree
+ * (Layer 4, height 9: 2^(9+1) - 1 = 1,023 nodes * 16 bytes = 16,368 bytes).
+ * Contains NO secrets. Authenticated against sl_root before use; speeds up
+ * stateless signing by ~1.20x (~17% fewer hashes) with identical signatures.
+ */
+#define SHRINCS_SL_TOP_CACHE_NODES 1023u
+typedef struct {
+    uint8_t valid;
+    uint8_t pk_seed[16];
+    uint8_t sl_root[16];
+    uint8_t nodes[SHRINCS_SL_TOP_CACHE_NODES][16]; /* 1-indexed heap layout stored at [idx-1] */
+} shrincs_sl_top_cache_t;
+
 /* Optional progress reporting hook for long-running K210/host operations. */
 typedef void (*shrincs_progress_fn)(
     void *user_ctx,
@@ -83,7 +97,14 @@ int shrincs_keygen(
     uint8_t tree_depth,
     uint8_t seckey_out[SHRINCS_SECKEY_BYTES],
     uint8_t pubkey_out[SHRINCS_PUBKEY_BYTES],
-    shrincs_bxmss8_cache_t *optional_cache
+    shrincs_bxmss8_cache_t *optional_cache,
+    shrincs_sl_top_cache_t *optional_sl_cache
+);
+
+int shrincs_build_sl_top_cache(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t seckey[SHRINCS_SECKEY_BYTES],
+    shrincs_sl_top_cache_t *cache_out
 );
 
 int shrincs_pubkey_from_seckey(
@@ -102,6 +123,7 @@ int shrincs_sign(
     uint64_t state_ctr,
     const uint8_t *opt_rand_16,
     const shrincs_bxmss8_cache_t *optional_cache,
+    const shrincs_sl_top_cache_t *optional_sl_cache,
     uint8_t *sig_out,
     size_t sig_out_cap,
     size_t *sig_len_out

@@ -453,6 +453,10 @@ class ShrincsLoginPage(ShrincsBasePage):
             seckey, p521_priv = unpack_key_backup_plaintext(plain)
             pubkey = shrincs.pubkey_from_seckey(seckey)
             p521_pub = shrincs.p521_pubkey_from_priv(p521_priv) if p521_priv else b""
+            progress = ProgressRenderer(self.ctx, "Caching SL top tree")
+            t_cache_start = time.ticks_ms()
+            shrincs.build_sl_cache(seckey, progress)
+            cache_ms = _elapsed_ms(t_cache_start)
         except Exception as e:
             self.flash_error("Load failed:\n%s" % str(e))
             return MENU_CONTINUE
@@ -461,9 +465,9 @@ class ShrincsLoginPage(ShrincsBasePage):
         self.session = ShrincsSession(
             seckey, pubkey, p521_priv, p521_pub, restored_backup=True
         )
-        self.flash_text(
-            "Loaded (STATELESS-ONLY)\nBackup never re-enables\nstateful leaves.\nFP: %s"
-            % self.session.fp_hex[:16]
+        self._show_timed_result(
+            "Loaded (STATELESS-ONLY)\nFP: %s\nSL Cache: %s\n\nPress to continue"
+            % (self.session.fp_hex[:16], format_elapsed_ms(cache_ms))
         )
         return MENU_EXIT
 

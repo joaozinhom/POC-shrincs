@@ -42,6 +42,7 @@
  * against sf_root before use); g_sig_buf is wiped immediately after copying.
  */
 static shrincs_bxmss8_cache_t g_bxmss8_cache;
+static shrincs_sl_top_cache_t g_sl_top_cache;
 static uint8_t g_sig_buf[SHRINCS_SL_SIG_BYTES];
 static uint32_t g_wdt_hash_ticks = 0u;
 
@@ -268,6 +269,7 @@ STATIC mp_obj_t mod_shrincs_keygen(
     int use_cache = (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u);
 
     shrincs_memzero(&g_bxmss8_cache, sizeof(g_bxmss8_cache));
+    shrincs_memzero(&g_sl_top_cache, sizeof(g_sl_top_cache));
     shrincs_memzero(seckey_out, sizeof(seckey_out));
     shrincs_memzero(pubkey_out, sizeof(pubkey_out));
     shrincs_memzero(p521_priv, sizeof(p521_priv));
@@ -282,7 +284,8 @@ STATIC mp_obj_t mod_shrincs_keygen(
         depth,
         seckey_out,
         pubkey_out,
-        use_cache ? &g_bxmss8_cache : NULL
+        use_cache ? &g_bxmss8_cache : NULL,
+        &g_sl_top_cache
     );
     if (rc == SHRINCS_OK && !pure) {
         shrincs_progress_trampoline((void *)cb, "P521_KEYGEN", 0u, 1u);
@@ -296,6 +299,7 @@ STATIC mp_obj_t mod_shrincs_keygen(
         shrincs_memzero(seckey_out, sizeof(seckey_out));
         shrincs_memzero(p521_priv, sizeof(p521_priv));
         shrincs_memzero(&g_bxmss8_cache, sizeof(g_bxmss8_cache));
+        shrincs_memzero(&g_sl_top_cache, sizeof(g_sl_top_cache));
         raise_shrincs_error("keygen", rc);
     }
 
@@ -312,10 +316,55 @@ STATIC mp_obj_t mod_shrincs_keygen(
         tuple_items[3] = mp_obj_new_bytes(p521_pub, sizeof(p521_pub));
     }
     shrincs_memzero(p521_priv, sizeof(p521_priv));
-    tuple_items[4] = mp_obj_new_bool(g_bxmss8_cache.valid != 0u);
+    tuple_items[4] = mp_obj_new_bool(
+        (use_cache ? (g_bxmss8_cache.valid != 0u) : true) && (g_sl_top_cache.valid != 0u)
+    );
     return mp_obj_new_tuple(5, tuple_items);
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_KW(mod_shrincs_keygen_obj, 1, mod_shrincs_keygen);
+
+/* shrincs.build_sl_cache(seckey, progress_cb=None) -> bool */
+STATIC mp_obj_t mod_shrincs_build_sl_cache(
+    size_t n_args,
+    const mp_obj_t *pos_args,
+    mp_map_t *kw_args
+) {
+    enum { ARG_seckey, ARG_progress_cb };
+    static const mp_arg_t allowed_args[] = {
+        { MP_QSTR_seckey, MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = MP_OBJ_NULL } },
+        { MP_QSTR_progress_cb, MP_ARG_OBJ, { .u_obj = mp_const_none } },
+    };
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
+    mp_arg_parse_all(
+        n_args, pos_args, kw_args, MP_ARRAY_SIZE(allowed_args), allowed_args, args
+    );
+
+    mp_buffer_info_t sk_buf;
+    mp_get_buffer_raise(args[ARG_seckey].u_obj, &sk_buf, MP_BUFFER_READ);
+    if (sk_buf.len != SHRINCS_SECKEY_BYTES) {
+        mp_raise_ValueError("seckey must be 82 bytes");
+    }
+    mp_obj_t cb = args[ARG_progress_cb].u_obj;
+    if (cb != mp_const_none && !mp_obj_is_callable(cb)) {
+        mp_raise_TypeError("progress_cb must be callable or None");
+    }
+
+    shrincs_memzero(&g_bxmss8_cache, sizeof(g_bxmss8_cache));
+    shrincs_memzero(&g_sl_top_cache, sizeof(g_sl_top_cache));
+    shrincs_set_progress_callback(shrincs_progress_trampoline, (void *)cb);
+    wdt_feed(WDT_DEVICE_0);
+    int rc = shrincs_build_sl_top_cache(
+        &K210_HW_BACKEND, (const uint8_t *)sk_buf.buf, &g_sl_top_cache
+    );
+    shrincs_set_progress_callback(NULL, NULL);
+    wdt_feed(WDT_DEVICE_0);
+    if (rc != SHRINCS_OK) {
+        shrincs_memzero(&g_sl_top_cache, sizeof(g_sl_top_cache));
+        raise_shrincs_error("build_sl_cache", rc);
+    }
+    return mp_obj_new_bool(g_sl_top_cache.valid != 0u);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_KW(mod_shrincs_build_sl_cache_obj, 1, mod_shrincs_build_sl_cache);
 
 /* shrincs.pubkey_from_seckey(seckey) -> bytes(48) */
 STATIC mp_obj_t mod_shrincs_pubkey_from_seckey(mp_obj_t seckey_obj) {
@@ -421,6 +470,10 @@ STATIC mp_obj_t mod_shrincs_sign(
     if (g_bxmss8_cache.valid != 0u) {
         cache_arg = &g_bxmss8_cache;
     }
+    const shrincs_sl_top_cache_t *sl_cache_arg = NULL;
+    if (g_sl_top_cache.valid != 0u) {
+        sl_cache_arg = &g_sl_top_cache;
+    }
 
     size_t sig_len = 0u;
     shrincs_memzero(g_sig_buf, sizeof(g_sig_buf));
@@ -437,6 +490,7 @@ STATIC mp_obj_t mod_shrincs_sign(
         (uint64_t)ctr_i,
         opt_rand_ptr,
         cache_arg,
+        sl_cache_arg,
         g_sig_buf,
         sizeof(g_sig_buf),
         &sig_len
@@ -575,6 +629,7 @@ STATIC MP_DEFINE_CONST_FUN_OBJ_3(mod_shrincs_p521_verify_obj, mod_shrincs_p521_v
 /* shrincs.clear_cache() -> None */
 STATIC mp_obj_t mod_shrincs_clear_cache(void) {
     shrincs_memzero(&g_bxmss8_cache, sizeof(g_bxmss8_cache));
+    shrincs_memzero(&g_sl_top_cache, sizeof(g_sl_top_cache));
     shrincs_memzero(g_sig_buf, sizeof(g_sig_buf));
     return mp_const_none;
 }
@@ -584,6 +639,7 @@ STATIC const mp_rom_map_elem_t shrincs_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_shrincs) },
     { MP_ROM_QSTR(MP_QSTR_hkdf_sha256), MP_ROM_PTR(&mod_shrincs_hkdf_sha256_obj) },
     { MP_ROM_QSTR(MP_QSTR_keygen), MP_ROM_PTR(&mod_shrincs_keygen_obj) },
+    { MP_ROM_QSTR(MP_QSTR_build_sl_cache), MP_ROM_PTR(&mod_shrincs_build_sl_cache_obj) },
     { MP_ROM_QSTR(MP_QSTR_pubkey_from_seckey), MP_ROM_PTR(&mod_shrincs_pubkey_from_seckey_obj) },
     { MP_ROM_QSTR(MP_QSTR_p521_pubkey_from_priv), MP_ROM_PTR(&mod_shrincs_p521_pubkey_from_priv_obj) },
     { MP_ROM_QSTR(MP_QSTR_sign), MP_ROM_PTR(&mod_shrincs_sign_obj) },

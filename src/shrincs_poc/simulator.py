@@ -143,6 +143,7 @@ class SimulatorApp:
         self.key_p521_pub = None
         self.key_fingerprint = None
         self.key_bxmss8_cache = None
+        self.key_sl_top_cache = None
         self.stateful_allowed = False
         self.leaf_counter = 0
 
@@ -284,6 +285,7 @@ class SimulatorApp:
         self.key_p521_pub = kg.p521_pub
         self.key_fingerprint = kg.fingerprint
         self.key_bxmss8_cache = kg.bxmss8_cache
+        self.key_sl_top_cache = kg.sl_top_cache
         self.stateful_allowed = True
         self.leaf_counter = 0
         self.logged_in = True
@@ -371,17 +373,29 @@ class SimulatorApp:
         self.key_p521_pub = p5_pk_res.pubkey
         self.key_fingerprint = sh_pk_res.fingerprint
         self.key_bxmss8_cache = None
+        t_cache_start = time.monotonic()
+        sl_cache_res = self.bridge.build_sl_top_cache(
+            self.key_seckey,
+            progress_cb=self._make_progress_cb("Caching SL top tree"),
+        )
+        cache_ms = _elapsed_ms(t_cache_start)
+        self.key_sl_top_cache = sl_cache_res.sl_top_cache
         # Spec safety rule: restored static backup MUST start stateless-only!
         self.stateful_allowed = False
         self.logged_in = True
         self.current = self.home
 
-        fp_hex = dec.fingerprint.hex()[:16]
-        self._show_message_and_wait(
-            "KEF Key Restored!\n"
-            "Mode: STATELESS-ONLY\n"
-            f"Key hash: {fp_hex}...\n"
-            f"RV64 inst: {dec.minstret}"
+        fp_hex = self.key_fingerprint.hex()[:16]
+        BACKEND_LOGGER.info(
+            "Restore complete: fp=%s cache_ms=%d dec_minstret=%d cache_minstret=%d",
+            fp_hex,
+            cache_ms,
+            dec.minstret,
+            sl_cache_res.minstret,
+        )
+        self._show_timed_result(
+            "Loaded (STATELESS-ONLY)\nFP: %s\nSL Cache: %s\n\nPress to continue"
+            % (fp_hex, format_elapsed_ms(cache_ms))
         )
         return 1
 
@@ -491,6 +505,7 @@ class SimulatorApp:
                 use_flash_store_then_sign=use_sf,
                 state_ctr=self.leaf_counter,
                 bxmss8_cache=self.key_bxmss8_cache,
+                sl_top_cache=getattr(self, "key_sl_top_cache", None),
                 progress_cb=self._make_progress_cb(f"{sign_title}+P521"),
             )
             env_mode = (
@@ -508,6 +523,7 @@ class SimulatorApp:
                 use_flash_store_then_sign=use_sf,
                 state_ctr=self.leaf_counter,
                 bxmss8_cache=self.key_bxmss8_cache,
+                sl_top_cache=getattr(self, "key_sl_top_cache", None),
                 progress_cb=self._make_progress_cb(sign_title),
             )
             env_mode = (

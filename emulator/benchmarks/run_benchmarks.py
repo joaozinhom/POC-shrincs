@@ -215,6 +215,17 @@ def run_benchmark_suite(
             host_ms=dt,
         )
 
+        sl_cache_res, dt = _time_host_ms(
+            lambda: native.build_sl_top_cache(kg_pure.seckey), 3
+        )
+        upsert(
+            "shrincs_build_sl_cache",
+            "Pure SHRINCS",
+            "SHRINCS build SL top-tree cache (recovery)",
+            f"{len(sl_cache_res.sl_top_cache):,d} B",
+            host_ms=dt,
+        )
+
         sf_cached, dt = _time_host_ms(
             lambda: native.sign_shrincs(
                 kg_pure.seckey,
@@ -258,6 +269,27 @@ def run_benchmark_suite(
             ur_qr_parts=sf_qr_parts,
         )
 
+        sl_cached, dt = _time_host_ms(
+            lambda: native.sign_shrincs(
+                kg_pure.seckey,
+                msg,
+                ctx=ctx,
+                use_stateful=False,
+                use_flash_store_then_sign=False,
+                sl_top_cache=kg_pure.sl_top_cache,
+            ),
+            2,
+        )
+        sl_qr_parts = len(encode_animated_ur_parts(sl_cached.shrincs_sig, 200))
+        upsert(
+            "shrincs_sign_sl_cached",
+            "Pure SHRINCS",
+            "SHRINCS sign stateless (SL top cached + self-verify)",
+            f"{len(sl_cached.shrincs_sig)} B",
+            host_ms=dt,
+            ur_qr_parts=sl_qr_parts,
+        )
+
         sl_sig, dt = _time_host_ms(
             lambda: native.sign_shrincs(
                 kg_pure.seckey,
@@ -265,14 +297,15 @@ def run_benchmark_suite(
                 ctx=ctx,
                 use_stateful=False,
                 use_flash_store_then_sign=False,
+                sl_top_cache=None,
             ),
             2,
         )
-        sl_qr_parts = len(encode_animated_ur_parts(sl_sig.shrincs_sig, 200))
+        assert sl_cached.shrincs_sig == sl_sig.shrincs_sig
         upsert(
             "shrincs_sign_sl",
             "Pure SHRINCS",
-            "SHRINCS sign stateless (SLH-DSA + self-verify)",
+            "SHRINCS sign stateless (SLH-DSA uncached + self-verify)",
             f"{len(sl_sig.shrincs_sig)} B",
             host_ms=dt,
             ur_qr_parts=sl_qr_parts,
@@ -396,6 +429,7 @@ def run_benchmark_suite(
                     ctx=hyb_ctx,
                     use_stateful=False,
                     use_flash_store_then_sign=False,
+                    sl_top_cache=kg_hyb.sl_top_cache,
                 ),
                 2,
             )
@@ -542,6 +576,18 @@ def run_benchmark_suite(
                 dt,
             )
 
+            sl_cache_res, dt = _measure_k210(
+                lambda: emu.build_sl_top_cache(kg_pure.seckey)
+            )
+            _record_k210(
+                "shrincs_build_sl_cache",
+                "Pure SHRINCS",
+                "SHRINCS build SL top-tree cache (recovery)",
+                f"{len(sl_cache_res.sl_top_cache):,d} B",
+                sl_cache_res,
+                dt,
+            )
+
             sf_cached, dt = _measure_k210(
                 lambda: emu.sign_shrincs(
                     kg_pure.seckey,
@@ -585,6 +631,27 @@ def run_benchmark_suite(
                 ur_qr_parts=sf_qr,
             )
 
+            sl_cached, dt = _measure_k210(
+                lambda: emu.sign_shrincs(
+                    kg_pure.seckey,
+                    msg,
+                    ctx=ctx,
+                    use_stateful=False,
+                    use_flash_store_then_sign=False,
+                    sl_top_cache=kg_pure.sl_top_cache,
+                )
+            )
+            sl_qr = len(encode_animated_ur_parts(sl_cached.shrincs_sig, 200))
+            _record_k210(
+                "shrincs_sign_sl_cached",
+                "Pure SHRINCS",
+                "SHRINCS sign stateless (SL top cached + self-verify)",
+                f"{len(sl_cached.shrincs_sig)} B",
+                sl_cached,
+                dt,
+                ur_qr_parts=sl_qr,
+            )
+
             sl_sig, dt = _measure_k210(
                 lambda: emu.sign_shrincs(
                     kg_pure.seckey,
@@ -592,13 +659,14 @@ def run_benchmark_suite(
                     ctx=ctx,
                     use_stateful=False,
                     use_flash_store_then_sign=False,
+                    sl_top_cache=None,
                 )
             )
-            sl_qr = len(encode_animated_ur_parts(sl_sig.shrincs_sig, 200))
+            assert sl_cached.shrincs_sig == sl_sig.shrincs_sig
             _record_k210(
                 "shrincs_sign_sl",
                 "Pure SHRINCS",
-                "SHRINCS sign stateless (SLH-DSA + self-verify)",
+                "SHRINCS sign stateless (SLH-DSA uncached + self-verify)",
                 f"{len(sl_sig.shrincs_sig)} B",
                 sl_sig,
                 dt,
@@ -730,6 +798,7 @@ def run_benchmark_suite(
                         ctx=hyb_ctx,
                         use_stateful=False,
                         use_flash_store_then_sign=False,
+                        sl_top_cache=kg_hyb.sl_top_cache,
                     )
                 )
                 _record_k210(
@@ -815,6 +884,7 @@ def run_benchmark_suite(
     ordered_rows = [rows_by_key[k] for k in order]
     sf_c = rows_by_key.get("shrincs_sign_sf_cached")
     sf_u = rows_by_key.get("shrincs_sign_sf_uncached")
+    sl_c = rows_by_key.get("shrincs_sign_sl_cached")
     sl = rows_by_key.get("shrincs_sign_sl")
     v_sf_row = rows_by_key.get("shrincs_verify_sf")
     v_sl_row = rows_by_key.get("shrincs_verify_sl")
@@ -827,6 +897,11 @@ def run_benchmark_suite(
     comparison = {
         "signature_bytes": {"stateful_bxmss8": 660, "stateless_slh_dsa": 5777},
         "signature_size_ratio": round(5777 / 660, 2),
+        "cache_bytes": {
+            "stateful_bxmss8": 8176,
+            "stateless_top_xmss": 16368,
+            "total": 24544,
+        },
         "ur_qr_parts_200b": {
             "stateful_bxmss8": sf_c.ur_qr_parts if sf_c else None,
             "stateless_slh_dsa": sl.ur_qr_parts if sl else None,
@@ -836,6 +911,9 @@ def run_benchmark_suite(
         ),
         "host_sign_ratio_sl_over_sf_uncached": _ratio(
             sl.host_ms if sl else None, sf_u.host_ms if sf_u else None
+        ),
+        "host_sl_cache_speedup": _ratio(
+            sl.host_ms if sl else None, sl_c.host_ms if sl_c else None
         ),
         "host_verify_ratio_sl_over_sf": _ratio(
             v_sl_row.host_ms if v_sl_row else None,
@@ -847,9 +925,16 @@ def run_benchmark_suite(
         "k210_minstret_ratio_sl_over_sf_uncached": _ratio(
             sl.k210_minstret if sl else None, sf_u.k210_minstret if sf_u else None
         ),
+        "k210_minstret_sl_cache_speedup": _ratio(
+            sl.k210_minstret if sl else None, sl_c.k210_minstret if sl_c else None
+        ),
         "k210_sha_compressions_ratio_sl_over_sf_cached": _ratio(
             sl.k210_sha_compressions if sl else None,
             sf_c.k210_sha_compressions if sf_c else None,
+        ),
+        "k210_sha_compressions_sl_cache_speedup": _ratio(
+            sl.k210_sha_compressions if sl else None,
+            sl_c.k210_sha_compressions if sl_c else None,
         ),
         "k210_verify_minstret_ratio_sl_over_sf": _ratio(
             v_sl_row.k210_minstret if v_sl_row else None,
@@ -889,28 +974,31 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     cmp = report["stateful_vs_stateless"]
     sf_c = rows.get("shrincs_sign_sf_cached", {})
     sf_u = rows.get("shrincs_sign_sf_uncached", {})
+    sl_c = rows.get("shrincs_sign_sl_cached", {})
     sl = rows.get("shrincs_sign_sl", {})
     v_sf = rows.get("shrincs_verify_sf", {})
     v_sl = rows.get("shrincs_verify_sl", {})
     kg_p = rows.get("shrincs_keygen_pure", {})
     pk_p = rows.get("shrincs_derive_pk", {})
+    sl_build = rows.get("shrincs_build_sl_cache", {})
 
     lines = [
         f"## Pure SHRINCS (No P-521): Stateful (BXMSS-8) vs Stateless (SLH-DSA)",
         "",
-        "| Metric | Stateful Cached (BXMSS-8) | Stateful Uncached (BXMSS-8) | Stateless (SLH-DSA) | Ratio (Stateless / SF Cached) |",
-        "|---|---:|---:|---:|---:|",
-        f"| Signature size | 660 B | 660 B | 5,777 B | {_fmt_ratio(cmp['signature_size_ratio'])} |",
-        f"| Animated uUR QR parts (200B frag) | {sf_c.get('ur_qr_parts', '-')} | {sf_u.get('ur_qr_parts', '-')} | {sl.get('ur_qr_parts', '-')} | {_fmt_ratio((sl.get('ur_qr_parts') / sf_c.get('ur_qr_parts')) if sl.get('ur_qr_parts') and sf_c.get('ur_qr_parts') else None)} |",
-        f"| Sign Host C (ms) | {_fmt_ms(sf_c.get('host_ms'))} | {_fmt_ms(sf_u.get('host_ms'))} | {_fmt_ms(sl.get('host_ms'))} | {_fmt_ratio(cmp['host_sign_ratio_sl_over_sf_cached'])} |",
-        f"| Sign K210 RV64 minstret | {_fmt_int(sf_c.get('k210_minstret'))} | {_fmt_int(sf_u.get('k210_minstret'))} | {_fmt_int(sl.get('k210_minstret'))} | {_fmt_ratio(cmp['k210_minstret_ratio_sl_over_sf_cached'])} |",
-        f"| Sign K210Sha256 starts | {_fmt_int(sf_c.get('k210_sha_starts'))} | {_fmt_int(sf_u.get('k210_sha_starts'))} | {_fmt_int(sl.get('k210_sha_starts'))} | {_fmt_ratio((sl.get('k210_sha_starts') / sf_c.get('k210_sha_starts')) if sl.get('k210_sha_starts') and sf_c.get('k210_sha_starts') else None)} |",
-        f"| Sign SHA-256 compressions | {_fmt_int(sf_c.get('k210_sha_compressions'))} | {_fmt_int(sf_u.get('k210_sha_compressions'))} | {_fmt_int(sl.get('k210_sha_compressions'))} | {_fmt_ratio(cmp['k210_sha_compressions_ratio_sl_over_sf_cached'])} |",
-        f"| Verify Host C (ms) | {_fmt_ms(v_sf.get('host_ms'))} | {_fmt_ms(v_sf.get('host_ms'))} | {_fmt_ms(v_sl.get('host_ms'))} | {_fmt_ratio(cmp['host_verify_ratio_sl_over_sf'])} |",
-        f"| Verify K210 RV64 minstret | {_fmt_int(v_sf.get('k210_minstret'))} | {_fmt_int(v_sf.get('k210_minstret'))} | {_fmt_int(v_sl.get('k210_minstret'))} | {_fmt_ratio(cmp['k210_verify_minstret_ratio_sl_over_sf'])} |",
-        f"| Verify SHA-256 compressions | {_fmt_int(v_sf.get('k210_sha_compressions'))} | {_fmt_int(v_sf.get('k210_sha_compressions'))} | {_fmt_int(v_sl.get('k210_sha_compressions'))} | {_fmt_ratio((v_sl.get('k210_sha_compressions') / v_sf.get('k210_sha_compressions')) if v_sl.get('k210_sha_compressions') and v_sf.get('k210_sha_compressions') else None)} |",
-        f"| Pure SHRINCS Keygen (one-time) | Host: {_fmt_ms(kg_p.get('host_ms'))} | K210 minstret: {_fmt_int(kg_p.get('k210_minstret'))} | Compressions: {_fmt_int(kg_p.get('k210_sha_compressions'))} | Cache: 8,176 B |",
-        f"| Derive 48B Pubkey from Seckey | Host: {_fmt_ms(pk_p.get('host_ms'))} | K210 minstret: {_fmt_int(pk_p.get('k210_minstret'))} | Compressions: {_fmt_int(pk_p.get('k210_sha_compressions'))} | memcpy + FP |",
+        "| Metric | Stateful Cached (BXMSS-8) | Stateful Uncached (BXMSS-8) | Stateless Cached (SL Top) | Stateless Uncached (SLH-DSA) | SL Cache Speedup |",
+        "|---|---:|---:|---:|---:|---:|",
+        f"| Signature size | 660 B | 660 B | 5,777 B | 5,777 B | {_fmt_ratio(cmp['signature_size_ratio'])} (SL/SF) |",
+        f"| Animated uUR QR parts (200B frag) | {sf_c.get('ur_qr_parts', '-')} | {sf_u.get('ur_qr_parts', '-')} | {sl_c.get('ur_qr_parts', '-')} | {sl.get('ur_qr_parts', '-')} | {_fmt_ratio((sl.get('ur_qr_parts') / sf_c.get('ur_qr_parts')) if sl.get('ur_qr_parts') and sf_c.get('ur_qr_parts') else None)} (SL/SF) |",
+        f"| Sign Host C (ms) | {_fmt_ms(sf_c.get('host_ms'))} | {_fmt_ms(sf_u.get('host_ms'))} | {_fmt_ms(sl_c.get('host_ms'))} | {_fmt_ms(sl.get('host_ms'))} | {_fmt_ratio(cmp['host_sl_cache_speedup'])} |",
+        f"| Sign K210 RV64 minstret | {_fmt_int(sf_c.get('k210_minstret'))} | {_fmt_int(sf_u.get('k210_minstret'))} | {_fmt_int(sl_c.get('k210_minstret'))} | {_fmt_int(sl.get('k210_minstret'))} | {_fmt_ratio(cmp['k210_minstret_sl_cache_speedup'])} |",
+        f"| Sign K210Sha256 starts | {_fmt_int(sf_c.get('k210_sha_starts'))} | {_fmt_int(sf_u.get('k210_sha_starts'))} | {_fmt_int(sl_c.get('k210_sha_starts'))} | {_fmt_int(sl.get('k210_sha_starts'))} | {_fmt_ratio((sl.get('k210_sha_starts') / sl_c.get('k210_sha_starts')) if sl.get('k210_sha_starts') and sl_c.get('k210_sha_starts') else None)} |",
+        f"| Sign SHA-256 compressions | {_fmt_int(sf_c.get('k210_sha_compressions'))} | {_fmt_int(sf_u.get('k210_sha_compressions'))} | {_fmt_int(sl_c.get('k210_sha_compressions'))} | {_fmt_int(sl.get('k210_sha_compressions'))} | {_fmt_ratio(cmp['k210_sha_compressions_sl_cache_speedup'])} |",
+        f"| Verify Host C (ms) | {_fmt_ms(v_sf.get('host_ms'))} | {_fmt_ms(v_sf.get('host_ms'))} | {_fmt_ms(v_sl.get('host_ms'))} | {_fmt_ms(v_sl.get('host_ms'))} | {_fmt_ratio(cmp['host_verify_ratio_sl_over_sf'])} (SL/SF) |",
+        f"| Verify K210 RV64 minstret | {_fmt_int(v_sf.get('k210_minstret'))} | {_fmt_int(v_sf.get('k210_minstret'))} | {_fmt_int(v_sl.get('k210_minstret'))} | {_fmt_int(v_sl.get('k210_minstret'))} | {_fmt_ratio(cmp['k210_verify_minstret_ratio_sl_over_sf'])} (SL/SF) |",
+        f"| Verify SHA-256 compressions | {_fmt_int(v_sf.get('k210_sha_compressions'))} | {_fmt_int(v_sf.get('k210_sha_compressions'))} | {_fmt_int(v_sl.get('k210_sha_compressions'))} | {_fmt_int(v_sl.get('k210_sha_compressions'))} | {_fmt_ratio((v_sl.get('k210_sha_compressions') / v_sf.get('k210_sha_compressions')) if v_sl.get('k210_sha_compressions') and v_sf.get('k210_sha_compressions') else None)} (SL/SF) |",
+        f"| Pure SHRINCS Keygen (one-time) | Host: {_fmt_ms(kg_p.get('host_ms'))} | K210 minstret: {_fmt_int(kg_p.get('k210_minstret'))} | Compressions: {_fmt_int(kg_p.get('k210_sha_compressions'))} | Cache: 24,544 B (8,176 SF + 16,368 SL) | - |",
+        f"| Recovery Build SL Cache (one-time) | Host: {_fmt_ms(sl_build.get('host_ms'))} | K210 minstret: {_fmt_int(sl_build.get('k210_minstret'))} | Compressions: {_fmt_int(sl_build.get('k210_sha_compressions'))} | Cache: 16,368 B (Layer 4) | - |",
+        f"| Derive 48B Pubkey from Seckey | Host: {_fmt_ms(pk_p.get('host_ms'))} | K210 minstret: {_fmt_int(pk_p.get('k210_minstret'))} | Compressions: {_fmt_int(pk_p.get('k210_sha_compressions'))} | memcpy + FP | - |",
         "",
         "## Consolidated Benchmark Table",
         "",
