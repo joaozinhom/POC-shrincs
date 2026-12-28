@@ -329,9 +329,11 @@ def _load_hw_app(monkeypatch, fake_clock, shrincs_stub):
 
     class _FakeMenu:
         next_choices = []
+        created_items = []
 
         def __init__(self, ctx, items, **kwargs):
             self.items = items
+            _FakeMenu.created_items.append(items)
 
         def run_loop(self):
             choice = self.next_choices.pop(0) if self.next_choices else None
@@ -736,3 +738,131 @@ def test_load_key_rebuilds_sl_top_cache_keeps_stateless_only_and_displays_elapse
     assert "FP: %s" % login.session.fp_hex[:16] in load_screen
     assert "SL Cache: 2.740 s" in load_screen
     assert "Press to continue" in load_screen
+
+
+def test_firmware_sign_mode_menu_parity_and_stateless_without_burning_leaf(
+    tmp_path, monkeypatch
+):
+    import types
+    from shrincs_poc.ui_tree import SIGN_MODE_LABELS
+
+    clock = _FakeClock(start=100)
+    pubkey = b"\x11" * 48
+    seckey = b"\x22" * 82
+    sign_calls = []
+
+    def fake_sign(sk, msg, ctx, use_sf, ctr, opt_rand, progress):
+        sign_calls.append((use_sf, ctr))
+        clock.advance(500 if not use_sf else 50)
+        return (b"\xaa" * 660) if use_sf else (b"\xff" + b"\xbb" * 5776)
+
+    def fake_verify(*args):
+        clock.advance(20)
+        return True
+
+    shrincs_stub = types.SimpleNamespace(
+        MAX_LEAVES=256,
+        sign=fake_sign,
+        verify=fake_verify,
+        clear_cache=lambda: None,
+    )
+    app_mod, fake_menu, _, _, fake_sd = _load_hw_app(monkeypatch, clock, shrincs_stub)
+    monkeypatch.setattr(app_mod, "FLASH_DIR", str(tmp_path))
+    hw_store.init_state(pubkey, _sha256, base_dir=str(tmp_path))
+
+    ctx = _FakeCtx()
+    session = app_mod.ShrincsSession(seckey, pubkey, b"", b"", restored_backup=False)
+    page = app_mod.ShrincsHomePage(ctx, session)
+    monkeypatch.setattr(page, "_acquire_message", lambda: b"try stateless first")
+
+    # 1. Fresh key -> Sign -> SHRINCS Message (1) -> Stateless (2) -> Done (3)
+    fake_menu.created_items = []
+    fake_menu.next_choices = [1, 2, 3]
+    page.sign_menu()
+
+    # Exact screen-label parity with desktop simulator SIGN_MODE_LABELS[:2]
+    mode_items = fake_menu.created_items[1]
+    assert tuple(label for label, _cb in mode_items) == SIGN_MODE_LABELS[:2]
+    assert callable(mode_items[0][1]) and callable(mode_items[1][1])
+
+    assert sign_calls == [(False, 0)]
+    sl_screen, sl_color = ctx.screens[-1]
+    assert sl_color == 2
+    assert "Signed (Stateless SLH-DSA)" in sl_screen
+    assert "Sig: 5777 B" in sl_screen
+
+    # Voluntary stateless must NOT burn any stateful flash leaf
+    state_after_sl = hw_store.load_state(pubkey, _sha256, base_dir=str(tmp_path))
+    assert state_after_sl is not None and state_after_sl[2] == 0
+
+    # 2. Immediately sign Stateful (1) -> still gets leaf #0 and advances flash to 1
+    fake_menu.created_items = []
+    fake_menu.next_choices = [1, 1, 3]
+    page.sign_menu()
+
+    assert sign_calls == [(False, 0), (True, 0)]
+    sf_screen, _ = ctx.screens[-1]
+    assert "Signed (Stateful #0)" in sf_screen
+    assert "Sig: 660 B" in sf_screen
+    state_after_sf = hw_store.load_state(pubkey, _sha256, base_dir=str(tmp_path))
+    assert state_after_sf is not None and state_after_sf[2] == 1
+
+
+def test_firmware_sign_mode_disables_stateful_on_restored_corrupt_and_exhausted_keys(
+    tmp_path, monkeypatch
+):
+    import types
+
+    clock = _FakeClock(start=100)
+    pubkey = b"\x33" * 48
+    seckey = b"\x44" * 82
+    sign_calls = []
+
+    def fake_sign(sk, msg, ctx, use_sf, ctr, opt_rand, progress):
+        sign_calls.append((use_sf, ctr))
+        return (b"\xaa" * 660) if use_sf else (b"\xff" + b"\xbb" * 5776)
+
+    shrincs_stub = types.SimpleNamespace(
+        MAX_LEAVES=2,
+        sign=fake_sign,
+        verify=lambda *a: True,
+        clear_cache=lambda: None,
+    )
+    app_mod, fake_menu, _, _, _ = _load_hw_app(monkeypatch, clock, shrincs_stub)
+    monkeypatch.setattr(app_mod, "FLASH_DIR", str(tmp_path))
+
+    # Case A: Restored backup -> Stateful option is disabled (None) even if flash state exists
+    hw_store.init_state(pubkey, _sha256, base_dir=str(tmp_path))
+    ctx = _FakeCtx()
+    restored = app_mod.ShrincsSession(seckey, pubkey, b"", b"", restored_backup=True)
+    page_r = app_mod.ShrincsHomePage(ctx, restored)
+    monkeypatch.setattr(page_r, "_acquire_message", lambda: b"restored")
+    fake_menu.created_items = []
+    fake_menu.next_choices = [1, None]
+    page_r.sign_menu()
+    mode_items = fake_menu.created_items[1]
+    assert mode_items[0][0] == "Stateful (BXMSS-8)" and mode_items[0][1] is None
+    assert mode_items[1][0] == "Stateless (SLH-DSA)" and callable(mode_items[1][1])
+
+    # Defense in depth: even calling _sign_flow(want_stateful=True) stays stateless
+    fake_menu.next_choices = [3]
+    page_r._sign_flow(hybrid=False, want_stateful=True)
+    assert sign_calls == [(False, 0)]
+
+    # Case B: Exhausted leaves (ctr == MAX_LEAVES == 2) -> Stateful option disabled
+    hw_store.reserve_next_leaf(pubkey, 2, _sha256, base_dir=str(tmp_path))
+    hw_store.reserve_next_leaf(pubkey, 2, _sha256, base_dir=str(tmp_path))
+    fresh = app_mod.ShrincsSession(seckey, pubkey, b"", b"", restored_backup=False)
+    page_f = app_mod.ShrincsHomePage(ctx, fresh)
+    fake_menu.created_items = []
+    fake_menu.next_choices = [1, None]
+    page_f.sign_menu()
+    assert fake_menu.created_items[1][0][1] is None
+
+    # Case C: Corrupted flash state slot -> Stateful option disabled
+    hw_store.init_state(pubkey, _sha256, base_dir=str(tmp_path))
+    (tmp_path / hw_store.STATE_SLOTS[0]).write_bytes(b"corrupt")
+    fake_menu.created_items = []
+    fake_menu.next_choices = [1, None]
+    page_f.sign_menu()
+    assert fake_menu.created_items[1][0][1] is None

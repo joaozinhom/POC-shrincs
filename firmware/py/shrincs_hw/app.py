@@ -618,6 +618,14 @@ class ShrincsHomePage(ShrincsBasePage):
             self.flash_error("Backup failed:\n%s" % str(e))
         return MENU_CONTINUE
 
+    def _can_sign_stateful(self):
+        if self.session.restored_backup:
+            return False
+        st = load_state(self.session.pubkey, _sha256_bytes, base_dir=FLASH_DIR)
+        if st is None:
+            return False
+        return st[2] < shrincs.MAX_LEAVES
+
     def sign_menu(self):
         items = [
             ("SHRINCS Message", lambda: 1),
@@ -630,7 +638,22 @@ class ShrincsHomePage(ShrincsBasePage):
         _, mode_idx = submenu.run_loop()
         if mode_idx is None:
             return MENU_CONTINUE
-        return self._sign_flow(hybrid=(mode_idx == 2))
+        return self._sign_mode_menu(hybrid=(mode_idx == 2))
+
+    def _sign_mode_menu(self, hybrid=False):
+        can_sf = self._can_sign_stateful()
+        mode_menu = Menu(
+            self.ctx,
+            [
+                ("Stateful (BXMSS-8)", (lambda: 1) if can_sf else None),
+                ("Stateless (SLH-DSA)", lambda: 2),
+            ],
+            back_status=lambda: None,
+        )
+        _, sig_mode = mode_menu.run_loop()
+        if sig_mode is None:
+            return MENU_CONTINUE
+        return self._sign_flow(hybrid=hybrid, want_stateful=(sig_mode == 1))
 
     def _acquire_message(self):
         src_menu = Menu(
@@ -685,7 +708,7 @@ class ShrincsHomePage(ShrincsBasePage):
             return text.encode("utf-8")
         return TEST_OVERFLOW_MESSAGE
 
-    def _sign_flow(self, hybrid=False):
+    def _sign_flow(self, hybrid=False, want_stateful=True):
         message = self._acquire_message()
         if message is None:
             return MENU_CONTINUE
@@ -700,7 +723,7 @@ class ShrincsHomePage(ShrincsBasePage):
             return MENU_CONTINUE
 
         # STORE-THEN-SIGN: commit incremented leaf counter in /flash BEFORE signing!
-        if self.session.restored_backup:
+        if (not want_stateful) or self.session.restored_backup:
             use_stateful, used_ctr, new_ctr = (False, 0, -1)
         else:
             use_stateful, used_ctr, new_ctr = reserve_next_leaf(

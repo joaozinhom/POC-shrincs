@@ -10,6 +10,7 @@ from shrincs_poc.ui_tree import (
     LOGIN_LABELS,
     MESSAGE_SOURCE_LABELS,
     SIGN_LABELS,
+    SIGN_MODE_LABELS,
 )
 
 KRUX_DEVICE_CONSTANTS = {
@@ -66,6 +67,40 @@ class SimulatorUiTests(unittest.TestCase):
 
     def test_sign_menu_is_shrincs_message_hybrid_p521_then_back(self):
         self.assertEqual(SIGN_LABELS, ("SHRINCS Message", "SHRINCS + P-521", "Back"))
+
+    def test_sign_mode_menu_labels_and_stateful_disable_behavior(self):
+        from shrincs_poc.pages import SignMode
+
+        self.assertEqual(
+            SIGN_MODE_LABELS,
+            ("Stateful (BXMSS-8)", "Stateless (SLH-DSA)", "Back"),
+        )
+
+        app = mock.Mock()
+        app.running = True
+        app.can_sign_stateful.return_value = True
+        app.select_sign_stateful.return_value = 0
+        app.select_sign_stateless.return_value = 0
+        app.show_sign.return_value = 0
+
+        page = SignMode(mock.Mock(), app)
+        page.ctx.input.next_action.side_effect = ["select"]
+        self.assertEqual(page.run(), 0)
+        app.select_sign_stateful.assert_called_once()
+
+        page = SignMode(mock.Mock(), app)
+        page.ctx.input.next_action.side_effect = ["next", "select"]
+        self.assertEqual(page.run(), 0)
+        app.select_sign_stateless.assert_called_once()
+
+        # When stateful is disallowed, Stateful callback must be None (disabled)
+        app.can_sign_stateful.return_value = False
+        app.select_sign_stateful.reset_mock()
+        page_ro = SignMode(mock.Mock(), app)
+        self.assertIsNone(page_ro.menu.actions[0])
+        page_ro.ctx.input.next_action.side_effect = ["select"]
+        self.assertEqual(page_ro.run(), 0)
+        app.select_sign_stateful.assert_not_called()
 
     def test_sign_menu_message_hybrid_and_back_still_work(self):
         from shrincs_poc.pages import Sign

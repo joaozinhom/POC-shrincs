@@ -149,6 +149,7 @@ class SimulatorApp:
 
         # Current signing flow context
         self._sign_hybrid = False
+        self._sign_stateful = True
         self.last_exported_envelope_path = None
         self.last_message_bytes = b""
 
@@ -455,12 +456,25 @@ class SimulatorApp:
 
     # ==================== Signing & Export (SD + Animated UR QR) ====================
 
+    def can_sign_stateful(self) -> bool:
+        return bool(
+            self.stateful_allowed and (self.leaf_counter < POC_FXMSS_MAX_LEAVES)
+        )
+
     def sign_shrincs_message(self):
         self._sign_hybrid = False
-        return self.show_message_source()
+        return self.show_sign_mode()
 
     def sign_hybrid_p521(self):
         self._sign_hybrid = True
+        return self.show_sign_mode()
+
+    def select_sign_stateful(self):
+        self._sign_stateful = True
+        return self.show_message_source()
+
+    def select_sign_stateless(self):
+        self._sign_stateful = False
         return self.show_message_source()
 
     def load_message_camera(self):
@@ -491,7 +505,12 @@ class SimulatorApp:
         if action == "back":
             return 0
 
-        use_sf = self.stateful_allowed and (self.leaf_counter < POC_FXMSS_MAX_LEAVES)
+        want_sf = bool(getattr(self, "_sign_stateful", True))
+        use_sf = (
+            want_sf
+            and self.stateful_allowed
+            and (self.leaf_counter < POC_FXMSS_MAX_LEAVES)
+        )
         sign_title = "K210 Sign (SF)" if use_sf else "K210 Sign (SL)"
         t_sign_wall = time.monotonic()
         if self._sign_hybrid:
@@ -537,7 +556,7 @@ class SimulatorApp:
 
         if res.was_stateful:
             self.leaf_counter = res.new_flash_ctr
-        else:
+        elif use_sf:
             self.stateful_allowed = False
 
         msg_sha256 = hashlib.sha256(message).digest()
@@ -728,6 +747,12 @@ class SimulatorApp:
         from .pages import Sign
 
         result = Sign(self.ctx, self).run()
+        return 0 if result in (0, 1) else result
+
+    def show_sign_mode(self):
+        from .pages import SignMode
+
+        result = SignMode(self.ctx, self).run()
         return 0 if result in (0, 1) else result
 
     def show_message_source(self):

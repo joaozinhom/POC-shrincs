@@ -1,6 +1,12 @@
 import time
 
-from .ui_tree import HOME_LABELS, LOGIN_LABELS, MESSAGE_SOURCE_LABELS, SIGN_LABELS
+from .ui_tree import (
+    HOME_LABELS,
+    LOGIN_LABELS,
+    MESSAGE_SOURCE_LABELS,
+    SIGN_LABELS,
+    SIGN_MODE_LABELS,
+)
 
 MENU_CONTINUE = 0
 MENU_EXIT = 1
@@ -110,6 +116,26 @@ class Sign(Page):
         )
 
 
+class SignMode(Page):
+    def __init__(self, ctx, app):
+        super().__init__(ctx, app)
+        self.menu = Menu(
+            self,
+            "Sign mode",
+            SIGN_MODE_LABELS,
+            [
+                (
+                    self.app.select_sign_stateful
+                    if self.app.can_sign_stateful()
+                    else None
+                ),
+                self.app.select_sign_stateless,
+                self.app.show_sign,
+            ],
+            back_index=2,
+        )
+
+
 class MessageSource(Page):
     def __init__(self, ctx, app):
         super().__init__(ctx, app)
@@ -121,7 +147,7 @@ class MessageSource(Page):
                 self.app.load_message_camera,
                 self.app.load_message_sd,
                 self.app.load_message_overflow,
-                self.app.show_sign,
+                self.app.show_sign_mode,
             ],
             back_index=3,
         )
@@ -130,12 +156,13 @@ class MessageSource(Page):
 class Preview(Page):
     def __init__(self, ctx, app):
         super().__init__(ctx, app)
-        labels = ("Login", "Home", "Sign", "Message input", "Back")
+        labels = ("Login", "Home", "Sign", "Sign mode", "Message input", "Back")
         actions = [
             lambda: self.app.show_tree("Login", LOGIN_LABELS),
             lambda: self.app.show_tree("Home", HOME_LABELS),
             lambda: self.app.show_tree("Sign", SIGN_LABELS),
+            lambda: self.app.show_tree("Sign mode", SIGN_MODE_LABELS),
             lambda: self.app.show_tree("Load message", MESSAGE_SOURCE_LABELS),
             self.app.show_login,
         ]
-        self.menu = Menu(self, "UI preview only", labels, actions, back_index=4)
+        self.menu = Menu(self, "UI preview only", labels, actions, back_index=5)

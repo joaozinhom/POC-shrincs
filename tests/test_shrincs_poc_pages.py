@@ -20,6 +20,7 @@ from shrincs_poc.pages import (
     MessageSource,
     Preview,
     Sign,
+    SignMode,
 )
 from shrincs_poc.qr_decoder import install_qr_decoder
 from shrincs_poc.ui_tree import (
@@ -27,6 +28,7 @@ from shrincs_poc.ui_tree import (
     LOGIN_LABELS,
     MESSAGE_SOURCE_LABELS,
     SIGN_LABELS,
+    SIGN_MODE_LABELS,
 )
 
 
@@ -97,6 +99,7 @@ def test_menu_touch_out_of_bounds_is_ignored_until_valid_action(mocker):
         (Login, "Login", LOGIN_LABELS),
         (Home, "Home", HOME_LABELS),
         (Sign, "Sign", SIGN_LABELS),
+        (SignMode, "Sign mode", SIGN_MODE_LABELS),
         (MessageSource, "Load message", MESSAGE_SOURCE_LABELS),
     ],
 )
@@ -105,6 +108,7 @@ def test_pages_bind_expected_titles_and_shrincs_labels(
 ):
     ctx = mocker.Mock()
     app = mocker.Mock()
+    app.can_sign_stateful.return_value = True
     page = page_cls(ctx, app)
 
     assert page.menu.title == expected_title
@@ -117,17 +121,19 @@ def test_preview_page_shows_all_navigation_trees(mocker):
     app = mocker.Mock()
     preview = Preview(ctx, app)
 
-    assert preview.menu.back_index == 4
+    assert preview.menu.back_index == 5
     preview.menu.actions[0]()
     preview.menu.actions[1]()
     preview.menu.actions[2]()
     preview.menu.actions[3]()
     preview.menu.actions[4]()
+    preview.menu.actions[5]()
 
     assert app.show_tree.call_args_list == [
         mocker.call("Login", LOGIN_LABELS),
         mocker.call("Home", HOME_LABELS),
         mocker.call("Sign", SIGN_LABELS),
+        mocker.call("Sign mode", SIGN_MODE_LABELS),
         mocker.call("Load message", MESSAGE_SOURCE_LABELS),
     ]
     app.show_login.assert_called_once_with()
@@ -579,3 +585,63 @@ def test_simulator_stateless_sd_stem_and_verify_hash_mismatch(mocker, tmp_path):
     verify_spy.assert_not_called()
     last_text = app.ctx.display.draw_centered_text.call_args[0][0]
     assert "Message SHA-256 mismatch" in last_text
+
+
+def test_simulator_fresh_key_can_choose_stateless_without_burning_leaf_then_stateful(
+    mocker, tmp_path
+):
+    from shrincs_poc.device_bridge import NativeCBridge
+    from shrincs_poc.export import decode_envelope
+    from shrincs_poc.simulator import SimulatorApp
+
+    app = SimulatorApp.__new__(SimulatorApp)
+    app.ctx = mocker.Mock()
+    app.ctx.input.wait_for_button.return_value = "select"
+    app.running = True
+    app.error = None
+    app.logged_in = False
+    app.sd_dir = tmp_path / "sd"
+    app.kef_path = app.sd_dir / "shrincs_key.kef"
+    app.bridge = NativeCBridge()
+    app.key_seckey = None
+    app.key_pubkey = None
+    app.key_p521_priv = None
+    app.key_p521_pub = None
+    app.key_fingerprint = None
+    app.key_bxmss8_cache = None
+    app.key_sl_top_cache = None
+    app.stateful_allowed = False
+    app.leaf_counter = 0
+    app._sign_hybrid = False
+    app._sign_stateful = True
+    app.last_exported_envelope_path = None
+    app.last_message_bytes = b""
+    app.login = mocker.Mock()
+    app.home = mocker.Mock()
+    app.current = app.login
+
+    assert app.create_key() == 1
+    assert app.can_sign_stateful() is True
+
+    # Choosing Stateless signs valid 5,777B stateless sig without burning leaf #0
+    # and keeps stateful_allowed True for future signings!
+    app._sign_hybrid = False
+    app._sign_stateful = False
+    assert app.load_message_sd() == 0
+    sl_env = decode_envelope(app.last_exported_envelope_path.read_bytes())
+    assert len(sl_env.shrincs_sig) == 5777
+    assert sl_env.shrincs_sig[0] == 255
+    assert app.leaf_counter == 0
+    assert app.stateful_allowed is True
+    assert app.can_sign_stateful() is True
+    sl_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Signed (Stateless SLH-DSA)" in sl_text
+
+    # Choosing Stateful next immediately signs leaf #0 (660B) and increments counter to 1
+    app._sign_stateful = True
+    assert app.load_message_sd() == 0
+    sf_env = decode_envelope(app.last_exported_envelope_path.read_bytes())
+    assert len(sf_env.shrincs_sig) == 660
+    assert app.leaf_counter == 1
+    sf_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Signed (Stateful #0)" in sf_text
