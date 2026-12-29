@@ -2,6 +2,7 @@ import time
 
 from .ui_tree import (
     HOME_LABELS,
+    KEYGEN_PROFILE_LABELS,
     LOGIN_LABELS,
     MESSAGE_SOURCE_LABELS,
     SIGN_LABELS,
@@ -75,11 +76,27 @@ class Login(Page):
             LOGIN_LABELS,
             [
                 self.app.load_key,
-                self.app.create_key,
+                self.app.show_keygen_profile,
                 self.app.verify_signature,
                 self.app.show_preview,
                 self.app.shutdown,
             ],
+        )
+
+
+class KeygenProfile(Page):
+    def __init__(self, ctx, app):
+        super().__init__(ctx, app)
+        self.menu = Menu(
+            self,
+            "Key profile",
+            KEYGEN_PROFILE_LABELS,
+            [
+                self.app.create_key_standard,
+                self.app.create_key_pruned_top1,
+                self.app.show_login,
+            ],
+            back_index=2,
         )
 
 

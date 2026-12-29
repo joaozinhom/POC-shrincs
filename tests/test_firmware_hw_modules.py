@@ -264,6 +264,9 @@ def test_firmware_micropython_syntax_and_nixos_portability_guardrails():
     assert "MP_REGISTER_MODULE(MP_QSTR_shrincs" in mod_c
     assert "g_sl_top_cache" in mod_c
     assert "MP_QSTR_build_sl_cache" in mod_c
+    assert "shrincs_keygen_exp_pruned_top1" in mod_c
+    assert "shrincs_sign_exp_pruned_top1" in mod_c
+    assert "MP_QSTR_is_pruned_top1" in mod_c
 
     # NixOS portability: no /bin/bash shebangs or hardcoded /Users/ paths in shell scripts or Makefiles
     shell_scripts = list((ROOT / "emulator/tests").glob("run_*.sh")) + [
@@ -649,6 +652,7 @@ def test_create_key_and_verify_flow_display_elapsed_time(tmp_path, monkeypatch):
     # 1. Keygen displays elapsed time and waits for button
     ctx = _FakeCtx()
     fake_cam.frames = [b"\x01" * 32, b"\x02" * 32]
+    fake_menu.next_choices = [1]  # Standard (2^40 SL)
     login = app_mod.ShrincsLoginPage(ctx)
     login.create_key()
     assert ctx.wait_calls == 2  # intro prompt + key ready timing screen
@@ -704,6 +708,7 @@ def test_load_key_rebuilds_sl_top_cache_keeps_stateless_only_and_displays_elapse
         pubkey_from_seckey=lambda sk: pubkey,
         p521_pubkey_from_priv=lambda priv: p521_pub,
         build_sl_cache=fake_build_sl_cache,
+        is_pruned_top1=lambda sk: False,
         clear_cache=lambda: None,
     )
     app_mod, fake_menu, _, fake_fm, _ = _load_hw_app(monkeypatch, clock, shrincs_stub)
@@ -751,7 +756,7 @@ def test_firmware_sign_mode_menu_parity_and_stateless_without_burning_leaf(
     seckey = b"\x22" * 82
     sign_calls = []
 
-    def fake_sign(sk, msg, ctx, use_sf, ctr, opt_rand, progress):
+    def fake_sign(sk, msg, ctx, use_sf, ctr, opt_rand, progress, prune_top1=False):
         sign_calls.append((use_sf, ctr))
         clock.advance(500 if not use_sf else 50)
         return (b"\xaa" * 660) if use_sf else (b"\xff" + b"\xbb" * 5776)
@@ -818,7 +823,7 @@ def test_firmware_sign_mode_disables_stateful_on_restored_corrupt_and_exhausted_
     seckey = b"\x44" * 82
     sign_calls = []
 
-    def fake_sign(sk, msg, ctx, use_sf, ctr, opt_rand, progress):
+    def fake_sign(sk, msg, ctx, use_sf, ctr, opt_rand, progress, prune_top1=False):
         sign_calls.append((use_sf, ctr))
         return (b"\xaa" * 660) if use_sf else (b"\xff" + b"\xbb" * 5776)
 
@@ -866,3 +871,106 @@ def test_firmware_sign_mode_disables_stateful_on_restored_corrupt_and_exhausted_
     fake_menu.next_choices = [1, None]
     page_f.sign_menu()
     assert fake_menu.created_items[1][0][1] is None
+
+
+def test_firmware_pruned_top1_create_sign_and_kef_restore_parity(tmp_path, monkeypatch):
+    import json
+    import types
+    from shrincs_poc.ui_tree import KEYGEN_PROFILE_LABELS
+
+    clock = _FakeClock(start=100)
+    pubkey = b"\x55" * 48
+    seckey = b"\x66" * 82
+    p521_priv = b"\x77" * 66
+    p521_pub = b"\x04" + b"\x88" * 132
+    keygen_calls = []
+    sign_calls = []
+    build_cache_calls = []
+
+    def fake_keygen(seed, shape, depth, pure, progress_cb=None, prune_top1=False):
+        keygen_calls.append(bool(prune_top1))
+        clock.advance(410)
+        return (seckey, pubkey, p521_priv, p521_pub, True)
+
+    def fake_sign(
+        sk, msg, ctx, use_sf, ctr, opt_rand, progress_cb=None, prune_top1=False
+    ):
+        sign_calls.append((bool(use_sf), int(ctr), bool(prune_top1)))
+        clock.advance(300)
+        return (b"\xaa" * 660) if use_sf else (b"\xff" + b"\xbb" * 5776)
+
+    shrincs_stub = types.SimpleNamespace(
+        SEED_BYTES=48,
+        FXMSS_SHAPE_BALANCED=1,
+        FXMSS_DEPTH=8,
+        MAX_LEAVES=256,
+        hkdf_sha256=_hkdf,
+        keygen=fake_keygen,
+        sign=fake_sign,
+        verify=lambda *a: True,
+        pubkey_from_seckey=lambda sk: pubkey,
+        p521_pubkey_from_priv=lambda priv: p521_pub,
+        build_sl_cache=lambda sk, cb=None: build_cache_calls.append(sk) or True,
+        is_pruned_top1=lambda sk: True,
+        clear_cache=lambda: None,
+    )
+    app_mod, fake_menu, fake_cam, fake_fm, fake_sd = _load_hw_app(
+        monkeypatch, clock, shrincs_stub
+    )
+    monkeypatch.setattr(app_mod, "FLASH_DIR", str(tmp_path))
+
+    # 1. Create key picking Pruned Top-1 (2^31)
+    ctx = _FakeCtx()
+    fake_cam.frames = [b"\x01" * 32, b"\x02" * 32]
+    login = app_mod.ShrincsLoginPage(ctx)
+    fake_menu.created_items = []
+    fake_menu.next_choices = [2]  # Pruned Top-1 (2^31)
+    rc = login.create_key()
+    assert rc == 1  # MENU_EXIT
+    profile_items = fake_menu.created_items[0]
+    assert tuple(label for label, _cb in profile_items) == KEYGEN_PROFILE_LABELS[:2]
+    assert keygen_calls == [True]
+    assert login.session is not None and login.session.prune_top1 is True
+    kg_screen, kg_color = ctx.screens[-1]
+    assert kg_color == 2
+    assert "Key Ready (Pruned Top-1)" in kg_screen
+    assert "Keygen: 410 ms" in kg_screen
+
+    # 2. Sign stateless under Pruned Top-1 session -> passes prune_top1=True & logs metadata
+    home = app_mod.ShrincsHomePage(ctx, login.session)
+    monkeypatch.setattr(home, "_acquire_message", lambda: b"pruned msg")
+    fake_sd.written = {}
+    fake_menu.next_choices = [1, 2, 2, 3]  # SHRINCS -> Stateless -> Save SD -> Done
+    home.sign_menu()
+    assert sign_calls == [(False, 0, True)]
+    sl_screen, _ = ctx.screens[-1]
+    assert "Signed (Stateless Pruned)" in sl_screen
+    json_files = [k for k in fake_sd.written if k.endswith(".json")]
+    assert len(json_files) == 1
+    meta = json.loads(fake_sd.written[json_files[0]])
+    assert meta["prune_top1"] is True
+
+    # 3. Restore KEF backup -> auto-detects prune_top1 and skips build_sl_cache!
+    kef_file = tmp_path / "pruned.kef"
+    kef_file.write_bytes(b"fake-kef")
+
+    class _FakeKefCipher:
+        def __init__(self, pin, id_bytes, iterations):
+            pass
+
+        def decrypt(self, payload, version):
+            return hw_store.pack_key_backup_plaintext(seckey, p521_priv)
+
+    monkeypatch.setattr(app_mod, "kef_unwrap", lambda _b: (b"id", 20, 100000, b"pay"))
+    monkeypatch.setattr(app_mod, "KefCipher", _FakeKefCipher)
+    login2 = app_mod.ShrincsLoginPage(ctx)
+    monkeypatch.setattr(login2, "_capture_pin", lambda _t: "1234")
+    fake_menu.next_choices = [1]  # Load KEF from SD
+    fake_fm.next_paths = [str(kef_file)]
+    assert login2.load_key() == 1
+    assert build_cache_calls == []
+    assert login2.session.restored_backup is True
+    assert login2.session.prune_top1 is True
+    load_screen, _ = ctx.screens[-1]
+    assert "Loaded (STATELESS-ONLY)" in load_screen
+    assert "Pruned Top-1 (2^31)" in load_screen

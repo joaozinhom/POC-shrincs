@@ -143,6 +143,19 @@ RPC_DIR = ROOT / "emulator/firmware/k210_shrincs_rpc"
 RPC_ELF = ROOT / "emulator/tests/build/k210_shrincs_rpc.elf"
 
 
+def _rpc_firmware_sources() -> list[Path]:
+    sources = list(CORE_DIR.glob("*.c")) + list(CORE_DIR.glob("*.h"))
+    sources.extend(
+        [
+            RPC_DIR / "k210_shrincs_rpc.c",
+            RPC_DIR / "Makefile",
+            ROOT / "emulator/tests/wp1/start_wp1.S",
+            ROOT / "emulator/tests/wp1/link.ld",
+        ]
+    )
+    return sources
+
+
 def _default_renode_path() -> Path:
     env_renode = os.environ.get("RENODE")
     if env_renode:
@@ -189,13 +202,16 @@ OP_BUILD_SL_CACHE = 14
 
 KEYGEN_FLAG_PURE_SHRINCS = 1 << 0
 KEYGEN_FLAG_INIT_FLASH = 1 << 1
+KEYGEN_FLAG_EXP_PRUNE_TOP1 = 1 << 2
 
 SIGN_FLAG_USE_STATE_CTR = 1 << 0
 SIGN_FLAG_FLASH_STORE_SIGN = 1 << 1
 SIGN_FLAG_HAS_OPT_RAND = 1 << 2
 SIGN_FLAG_HAS_BXMSS8_CACHE = 1 << 3
 SIGN_FLAG_HAS_SL_TOP_CACHE = 1 << 4
+SIGN_FLAG_EXP_PRUNE_TOP1 = 1 << 5
 
+POC_FXMSS_SHAPE_UNBALANCED = 0
 POC_FXMSS_SHAPE_BALANCED = 1
 POC_FXMSS_DEPTH = 8
 POC_FXMSS_MAX_LEAVES = 256
@@ -215,14 +231,16 @@ class KeygenResult:
     minstret: int = 0
     sha256_stats: str = ""
     sl_top_cache: bytes | None = None
+    prune_top1: bool = False
 
 
 @dataclass
 class SlCacheResult:
-    sl_top_cache: bytes
+    sl_top_cache: bytes | None
     backend: str
     minstret: int = 0
     sha256_stats: str = ""
+    prune_top1: bool = False
 
 
 @dataclass
@@ -239,6 +257,7 @@ class SignResult:
     shrincs_sign_ms: int = 0
     p521_sign_ms: int = 0
     self_verify_ms: int = 0
+    grind_trials: int = 0
 
 
 @dataclass
@@ -320,9 +339,17 @@ class K210EmulatorBridge:
         self.state_sector_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.state_sector_path.exists():
             self.state_sector_path.write_bytes(b"\xff" * STATE_SECTOR_SIZE)
+        self._last_rpc_done_monotonic: float | None = None
 
     def ensure_firmware(self) -> None:
-        if not self.elf_path.is_file():
+        needs_build = not self.elf_path.is_file()
+        if not needs_build and self.elf_path.resolve() == RPC_ELF.resolve():
+            elf_mtime = self.elf_path.stat().st_mtime
+            for src in _rpc_firmware_sources():
+                if src.is_file() and src.stat().st_mtime > elf_mtime:
+                    needs_build = True
+                    break
+        if needs_build:
             subprocess.run(
                 ["make", "-C", str(RPC_DIR), "all"],
                 check=True,
@@ -407,12 +434,18 @@ class K210EmulatorBridge:
             )
 
             lines: list[str] = []
+            self._last_rpc_done_monotonic = None
             assert proc.stdout is not None
             for raw_line in proc.stdout:
                 lines.append(raw_line)
                 stripped = raw_line.rstrip()
                 if stripped:
                     BACKEND_LOGGER.debug("renode: %s", stripped)
+                if (
+                    "KRUX_RPC_DONE" in stripped
+                    and self._last_rpc_done_monotonic is None
+                ):
+                    self._last_rpc_done_monotonic = time.monotonic()
                 prog = parse_k210_progress_line(stripped)
                 if prog is not None:
                     stage, done, total = prog
@@ -525,6 +558,7 @@ class K210EmulatorBridge:
         progress_cb: ProgressCallback | None = None,
         include_p521: bool = True,
         init_flash: bool | None = None,
+        prune_top1: bool = False,
     ) -> KeygenResult:
         if len(seed) != 48:
             raise ValueError("SHRINCS seed must be exactly 48 bytes")
@@ -535,6 +569,8 @@ class K210EmulatorBridge:
             flags |= KEYGEN_FLAG_PURE_SHRINCS
             if should_init_flash:
                 flags |= KEYGEN_FLAG_INIT_FLASH
+        if prune_top1:
+            flags |= KEYGEN_FLAG_EXP_PRUNE_TOP1
         status, minstret, aux, out, sha_stats, _ = self._call_rpc(
             OP_KEYGEN,
             payload,
@@ -565,6 +601,7 @@ class K210EmulatorBridge:
             minstret=minstret,
             sha256_stats=sha_stats,
             sl_top_cache=sl_cache,
+            prune_top1=bool(prune_top1),
         )
 
     def build_sl_top_cache(
@@ -581,6 +618,14 @@ class K210EmulatorBridge:
             virtual_run="00:00:15",
             progress_cb=progress_cb,
         )
+        if status == 0 and aux[0] == 2:
+            return SlCacheResult(
+                sl_top_cache=None,
+                backend=self.backend_name,
+                minstret=minstret,
+                sha256_stats=sha_stats,
+                prune_top1=True,
+            )
         if status != 0 or aux[0] != 1 or len(out) != SL_TOP_CACHE_BYTES:
             raise DeviceBridgeError(
                 f"K210 build_sl_top_cache failed: status={status} len={len(out)}"
@@ -590,6 +635,7 @@ class K210EmulatorBridge:
             backend=self.backend_name,
             minstret=minstret,
             sha256_stats=sha_stats,
+            prune_top1=False,
         )
 
     def keygen_shrincs_only(
@@ -599,6 +645,7 @@ class K210EmulatorBridge:
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
         init_flash: bool = False,
+        prune_top1: bool = False,
     ) -> KeygenResult:
         return self.keygen(
             seed,
@@ -607,6 +654,7 @@ class K210EmulatorBridge:
             progress_cb=progress_cb,
             include_p521=False,
             init_flash=init_flash,
+            prune_top1=prune_top1,
         )
 
     def _sign_common(
@@ -624,6 +672,7 @@ class K210EmulatorBridge:
         p521_priv: bytes = b"\x00" * 66,
         p521_pub: bytes = b"\x00" * 133,
         progress_cb: ProgressCallback | None = None,
+        prune_top1: bool = False,
     ) -> SignResult:
         if len(seckey) != 82:
             raise ValueError("SHRINCS secret key must be exactly 82 bytes")
@@ -646,8 +695,10 @@ class K210EmulatorBridge:
             flags |= SIGN_FLAG_HAS_OPT_RAND
         if bxmss8_cache is not None:
             flags |= SIGN_FLAG_HAS_BXMSS8_CACHE
-        if sl_top_cache is not None:
+        if sl_top_cache is not None and not prune_top1:
             flags |= SIGN_FLAG_HAS_SL_TOP_CACHE
+        if prune_top1:
+            flags |= SIGN_FLAG_EXP_PRUNE_TOP1
 
         opt_bytes = opt_rand if opt_rand is not None else b"\x00" * 16
         payload = (
@@ -702,25 +753,31 @@ class K210EmulatorBridge:
             ),
             default=t_call_start,
         )
+        t_rpc_end = (
+            self._last_rpc_done_monotonic
+            if self._last_rpc_done_monotonic is not None
+            else t_call_end
+        )
         t_sv = stage_starts.get("SELF_VERIFY")
         t_p521 = stage_starts.get("P521_SIGN")
         if t_sv is not None:
-            shrincs_sign_ms = max(0, int((t_sv - t_sign_start) * 1000))
-            sv_end = t_p521 if t_p521 is not None else t_call_end
-            self_verify_ms = max(0, int((sv_end - t_sv) * 1000))
+            shrincs_sign_ms = max(0, int(round((t_sv - t_sign_start) * 1000)))
+            sv_end = t_p521 if t_p521 is not None else t_rpc_end
+            self_verify_ms = max(0, int(round((sv_end - t_sv) * 1000)))
         else:
-            shrincs_sign_ms = max(0, int((t_call_end - t_sign_start) * 1000))
+            shrincs_sign_ms = max(0, int(round((t_rpc_end - t_sign_start) * 1000)))
             self_verify_ms = 0
         p521_sign_ms = (
-            max(0, int((t_call_end - t_p521) * 1000))
+            max(0, int(round((t_rpc_end - t_p521) * 1000)))
             if (op == OP_SIGN_HYBRID_P521 and t_p521 is not None)
             else 0
         )
+        was_stateful = bool(aux[0])
         return SignResult(
             shrincs_sig=shrincs_sig,
             p521_sig=p521_sig,
-            was_stateful=bool(aux[0]),
-            used_leaf_ctr=aux[1],
+            was_stateful=was_stateful,
+            used_leaf_ctr=aux[1] if was_stateful else state_ctr,
             new_flash_ctr=aux[2],
             self_verified=bool(aux[3]),
             backend=self.backend_name,
@@ -729,6 +786,7 @@ class K210EmulatorBridge:
             shrincs_sign_ms=shrincs_sign_ms,
             p521_sign_ms=p521_sign_ms,
             self_verify_ms=self_verify_ms,
+            grind_trials=aux[1] if (not was_stateful and prune_top1) else 0,
         )
 
     def sign_shrincs(
@@ -743,6 +801,7 @@ class K210EmulatorBridge:
         bxmss8_cache: bytes | None = None,
         sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
+        prune_top1: bool = False,
     ) -> SignResult:
         return self._sign_common(
             OP_SIGN_SHRINCS,
@@ -756,6 +815,7 @@ class K210EmulatorBridge:
             bxmss8_cache,
             sl_top_cache=sl_top_cache,
             progress_cb=progress_cb,
+            prune_top1=prune_top1,
         )
 
     def sign_hybrid_p521(
@@ -772,6 +832,7 @@ class K210EmulatorBridge:
         bxmss8_cache: bytes | None = None,
         sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
+        prune_top1: bool = False,
     ) -> SignResult:
         return self._sign_common(
             OP_SIGN_HYBRID_P521,
@@ -787,6 +848,7 @@ class K210EmulatorBridge:
             p521_priv=p521_priv,
             p521_pub=p521_pub,
             progress_cb=progress_cb,
+            prune_top1=prune_top1,
         )
 
     def verify_shrincs(
@@ -1198,6 +1260,41 @@ class NativeCBridge:
         ]
         lib.shrincs_sign.restype = ctypes.c_int
 
+        lib.shrincs_keygen_exp_pruned_top1.argtypes = [
+            ctypes.POINTER(_HashBackendC),
+            ctypes.c_char_p,
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_Bxmss8CacheC),
+        ]
+        lib.shrincs_keygen_exp_pruned_top1.restype = ctypes.c_int
+
+        lib.shrincs_is_exp_pruned_top1.argtypes = [
+            ctypes.POINTER(_HashBackendC),
+            ctypes.c_char_p,
+        ]
+        lib.shrincs_is_exp_pruned_top1.restype = ctypes.c_int
+
+        lib.shrincs_sign_exp_pruned_top1.argtypes = [
+            ctypes.POINTER(_HashBackendC),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_char_p,
+            ctypes.POINTER(_Bxmss8CacheC),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.shrincs_sign_exp_pruned_top1.restype = ctypes.c_int
+
         lib.shrincs_sw_keygen.argtypes = [
             ctypes.c_char_p,
             ctypes.c_uint8,
@@ -1434,6 +1531,7 @@ class NativeCBridge:
         progress_cb: ProgressCallback | None = None,
         include_p521: bool = True,
         init_flash: bool | None = None,
+        prune_top1: bool = False,
     ) -> KeygenResult:
         if len(seed) != 48:
             raise ValueError("SHRINCS seed must be exactly 48 bytes")
@@ -1447,16 +1545,27 @@ class NativeCBridge:
         use_cache = tree_shape == POC_FXMSS_SHAPE_BALANCED and tree_depth == 8
         sk = ctypes.create_string_buffer(82)
         pk = ctypes.create_string_buffer(48)
-        rc = self._lib.shrincs_keygen(
-            ctypes.byref(be),
-            seed,
-            tree_shape,
-            tree_depth,
-            sk,
-            pk,
-            ctypes.byref(cache_c) if use_cache else None,
-            ctypes.byref(sl_cache_c),
-        )
+        if prune_top1:
+            rc = self._lib.shrincs_keygen_exp_pruned_top1(
+                ctypes.byref(be),
+                seed,
+                tree_shape,
+                tree_depth,
+                sk,
+                pk,
+                ctypes.byref(cache_c) if use_cache else None,
+            )
+        else:
+            rc = self._lib.shrincs_keygen(
+                ctypes.byref(be),
+                seed,
+                tree_shape,
+                tree_depth,
+                sk,
+                pk,
+                ctypes.byref(cache_c) if use_cache else None,
+                ctypes.byref(sl_cache_c),
+            )
         if rc != 0:
             raise DeviceBridgeError(f"native C keygen failed: {rc}")
         p_priv_bytes = b""
@@ -1476,7 +1585,11 @@ class NativeCBridge:
         cache_bytes = (
             bytes(cache_c.nodes) if (use_cache and cache_c.valid == 1) else None
         )
-        sl_cache_bytes = bytes(sl_cache_c.nodes) if sl_cache_c.valid == 1 else None
+        sl_cache_bytes = (
+            bytes(sl_cache_c.nodes)
+            if (not prune_top1 and sl_cache_c.valid == 1)
+            else None
+        )
         if progress_cb is not None:
             progress_cb(100, "DONE", "native C")
         return KeygenResult(
@@ -1488,6 +1601,7 @@ class NativeCBridge:
             bxmss8_cache=cache_bytes,
             backend=self.backend_name,
             sl_top_cache=sl_cache_bytes,
+            prune_top1=bool(prune_top1),
         )
 
     def build_sl_top_cache(
@@ -1501,6 +1615,15 @@ class NativeCBridge:
             progress_cb(10, "SL_XMSS", "native C")
         be = _HashBackendC()
         self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+        is_pruned = self._lib.shrincs_is_exp_pruned_top1(ctypes.byref(be), seckey)
+        if is_pruned == 1:
+            if progress_cb is not None:
+                progress_cb(100, "DONE", "native C")
+            return SlCacheResult(
+                sl_top_cache=None,
+                backend=self.backend_name,
+                prune_top1=True,
+            )
         sl_cache_c = _SlTopCacheC()
         rc = self._lib.shrincs_build_sl_top_cache(
             ctypes.byref(be), seckey, ctypes.byref(sl_cache_c)
@@ -1512,6 +1635,7 @@ class NativeCBridge:
         return SlCacheResult(
             sl_top_cache=bytes(sl_cache_c.nodes),
             backend=self.backend_name,
+            prune_top1=False,
         )
 
     def keygen_shrincs_only(
@@ -1521,6 +1645,7 @@ class NativeCBridge:
         tree_depth: int = POC_FXMSS_DEPTH,
         progress_cb: ProgressCallback | None = None,
         init_flash: bool = False,
+        prune_top1: bool = False,
     ) -> KeygenResult:
         return self.keygen(
             seed,
@@ -1529,6 +1654,7 @@ class NativeCBridge:
             progress_cb=progress_cb,
             include_p521=False,
             init_flash=init_flash,
+            prune_top1=prune_top1,
         )
 
     def sign_shrincs(
@@ -1543,6 +1669,7 @@ class NativeCBridge:
         bxmss8_cache: bytes | None = None,
         sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
+        prune_top1: bool = False,
     ) -> SignResult:
         if len(seckey) != 82:
             raise ValueError("SHRINCS secret key must be exactly 82 bytes")
@@ -1579,8 +1706,9 @@ class NativeCBridge:
                     self._flash_counters[pk.raw] = new_ctr
         sig = ctypes.create_string_buffer(5777)
         sig_len = ctypes.c_size_t(0)
+        grind_trials = ctypes.c_uint32(0)
         t_sign_start = time.monotonic()
-        if bxmss8_cache is not None or sl_top_cache is not None:
+        if prune_top1 or bxmss8_cache is not None or sl_top_cache is not None:
             be = _HashBackendC()
             self._lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
             sf_cache_ptr = None
@@ -1592,29 +1720,47 @@ class NativeCBridge:
                 ctypes.memmove(cache_c.sf_root, pk.raw[32:48], 16)
                 ctypes.memmove(cache_c.nodes, bxmss8_cache, BXMSS8_CACHE_BYTES)
                 sf_cache_ptr = ctypes.byref(cache_c)
-            if sl_top_cache is not None:
+            if sl_top_cache is not None and not prune_top1:
                 sl_cache_c = _SlTopCacheC()
                 sl_cache_c.valid = 1
                 ctypes.memmove(sl_cache_c.pk_seed, pk.raw[:16], 16)
                 ctypes.memmove(sl_cache_c.sl_root, pk.raw[16:32], 16)
                 ctypes.memmove(sl_cache_c.nodes, sl_top_cache, SL_TOP_CACHE_BYTES)
                 sl_cache_ptr = ctypes.byref(sl_cache_c)
-            rc = self._lib.shrincs_sign(
-                ctypes.byref(be),
-                message,
-                len(message),
-                ctx,
-                len(ctx),
-                seckey,
-                1 if eff_use else 0,
-                eff_ctr,
-                opt_rand,
-                sf_cache_ptr,
-                sl_cache_ptr,
-                sig,
-                5777,
-                ctypes.byref(sig_len),
-            )
+            if prune_top1:
+                rc = self._lib.shrincs_sign_exp_pruned_top1(
+                    ctypes.byref(be),
+                    message,
+                    len(message),
+                    ctx,
+                    len(ctx),
+                    seckey,
+                    1 if eff_use else 0,
+                    eff_ctr,
+                    opt_rand,
+                    sf_cache_ptr,
+                    sig,
+                    5777,
+                    ctypes.byref(sig_len),
+                    ctypes.byref(grind_trials),
+                )
+            else:
+                rc = self._lib.shrincs_sign(
+                    ctypes.byref(be),
+                    message,
+                    len(message),
+                    ctx,
+                    len(ctx),
+                    seckey,
+                    1 if eff_use else 0,
+                    eff_ctr,
+                    opt_rand,
+                    sf_cache_ptr,
+                    sl_cache_ptr,
+                    sig,
+                    5777,
+                    ctypes.byref(sig_len),
+                )
         else:
             rc = self._lib.shrincs_sw_sign(
                 message,
@@ -1652,6 +1798,7 @@ class NativeCBridge:
             backend=self.backend_name,
             shrincs_sign_ms=shrincs_sign_ms,
             self_verify_ms=self_verify_ms,
+            grind_trials=grind_trials.value,
         )
 
     def sign_hybrid_p521(
@@ -1668,6 +1815,7 @@ class NativeCBridge:
         bxmss8_cache: bytes | None = None,
         sl_top_cache: bytes | None = None,
         progress_cb: ProgressCallback | None = None,
+        prune_top1: bool = False,
     ) -> SignResult:
         if len(p521_priv) != 66:
             raise ValueError("P-521 private scalar must be exactly 66 bytes")
@@ -1684,6 +1832,7 @@ class NativeCBridge:
             bxmss8_cache,
             sl_top_cache=sl_top_cache,
             progress_cb=progress_cb,
+            prune_top1=prune_top1,
         )
         if progress_cb is not None:
             progress_cb(85, "P521_SIGN", "native C")

@@ -88,12 +88,14 @@
 
 #define KEYGEN_FLAG_PURE_SHRINCS   (1u << 0)
 #define KEYGEN_FLAG_INIT_FLASH     (1u << 1)
+#define KEYGEN_FLAG_EXP_PRUNE_TOP1 (1u << 2)
 
 #define SIGN_FLAG_USE_STATE_CTR    (1u << 0)
 #define SIGN_FLAG_FLASH_STORE_SIGN (1u << 1)
 #define SIGN_FLAG_HAS_OPT_RAND     (1u << 2)
 #define SIGN_FLAG_HAS_BXMSS8_CACHE (1u << 3)
 #define SIGN_FLAG_HAS_SL_TOP_CACHE (1u << 4)
+#define SIGN_FLAG_EXP_PRUNE_TOP1   (1u << 5)
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -633,12 +635,20 @@ int main(void) {
 
             memset(&g_bxmss8_cache, 0, sizeof(g_bxmss8_cache));
             memset(&g_sl_top_cache, 0, sizeof(g_sl_top_cache));
-            rpc_progress_cb(NULL, "SL_XMSS", 0, 512);
-            status = shrincs_keygen(
-                &hw_hash, seed, shape, depth, sk_out, pk_out,
-                (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u) ? &g_bxmss8_cache : NULL,
-                &g_sl_top_cache
-            );
+            if (flags & KEYGEN_FLAG_EXP_PRUNE_TOP1) {
+                rpc_progress_cb(NULL, "SL_XMSS", 0, 1);
+                status = shrincs_keygen_exp_pruned_top1(
+                    &hw_hash, seed, shape, depth, sk_out, pk_out,
+                    (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u) ? &g_bxmss8_cache : NULL
+                );
+            } else {
+                rpc_progress_cb(NULL, "SL_XMSS", 0, 512);
+                status = shrincs_keygen(
+                    &hw_hash, seed, shape, depth, sk_out, pk_out,
+                    (shape == SHRINCS_FXMSS_SHAPE_BALANCED && depth == 8u) ? &g_bxmss8_cache : NULL,
+                    &g_sl_top_cache
+                );
+            }
             if (status == 0) {
                 if (flags & KEYGEN_FLAG_PURE_SHRINCS) {
                     memset(p521_priv, 0, P521_SCALAR_BYTES);
@@ -753,17 +763,27 @@ int main(void) {
             }
 
             /* Reserve 4 bytes at out[0..3] for shrincs_sig_len */
+            uint32_t grind_trials = 0u;
             rpc_progress_cb(NULL, use_ctr ? "WOTS_C" : "FORS", 0, use_ctr ? 1u : 10u);
-            status = shrincs_sign(
-                &hw_hash, msg_ptr, msg_len, ctx_ptr, ctx_len,
-                sk, use_ctr, effective_ctr, opt_rand, cache_arg, sl_cache_arg,
-                out + 4, SHRINCS_SL_SIG_BYTES, &sig_len
-            );
+            if (flags & SIGN_FLAG_EXP_PRUNE_TOP1) {
+                status = shrincs_sign_exp_pruned_top1(
+                    &hw_hash, msg_ptr, msg_len, ctx_ptr, ctx_len,
+                    sk, use_ctr, effective_ctr, opt_rand, cache_arg,
+                    out + 4, SHRINCS_SL_SIG_BYTES, &sig_len, &grind_trials
+                );
+            } else {
+                status = shrincs_sign(
+                    &hw_hash, msg_ptr, msg_len, ctx_ptr, ctx_len,
+                    sk, use_ctr, effective_ctr, opt_rand, cache_arg, sl_cache_arg,
+                    out + 4, SHRINCS_SL_SIG_BYTES, &sig_len
+                );
+            }
             if (status == 0) {
                 if (use_ctr) {
                     rpc_progress_cb(NULL, "WOTS_C", 1, 1);
                 }
                 /* Mandatory local self-verify inside K210 before exporting */
+                rpc_progress_cb(NULL, "SELF_VERIFY", 0, 1);
                 int sv = shrincs_verify(&hw_hash, msg_ptr, msg_len, out + 4, sig_len, ctx_ptr, ctx_len, pk);
                 if (sv != 1) {
                     status = -10;
@@ -773,7 +793,9 @@ int main(void) {
                     store_le32(out, (uint32_t)sig_len);
                     resp->out_len = (uint32_t)(4u + sig_len);
                     resp->aux0 = (out[4] != SHRINCS_FXMSS_HEIGHT) ? 1u : 0u; /* was_stateful */
-                    resp->aux1 = (uint32_t)effective_ctr;
+                    resp->aux1 = (resp->aux0 == 0u && (flags & SIGN_FLAG_EXP_PRUNE_TOP1))
+                        ? grind_trials
+                        : (uint32_t)effective_ctr;
                     resp->aux2 = (uint32_t)persisted_ctr;
                     resp->aux3 = 1u; /* self_verified */
 
@@ -997,16 +1019,26 @@ int main(void) {
             }
         }
     } else if (op == OP_BUILD_SL_CACHE) {
-        /* Input: seckey[82]; Output: sl_top_cache.nodes[16368] */
+        /* Input: seckey[82]; Output: sl_top_cache.nodes[16368] (aux0=1) or pruned_top1 (aux0=2) */
         if (in_len >= SHRINCS_SECKEY_BYTES) {
             memset(&g_bxmss8_cache, 0, sizeof(g_bxmss8_cache));
             memset(&g_sl_top_cache, 0, sizeof(g_sl_top_cache));
-            rpc_progress_cb(NULL, "SL_XMSS", 0, 512);
-            status = shrincs_build_sl_top_cache(&hw_hash, in, &g_sl_top_cache);
-            if (status == 0 && g_sl_top_cache.valid) {
-                memcpy(out, g_sl_top_cache.nodes, sizeof(g_sl_top_cache.nodes));
-                resp->out_len = (uint32_t)sizeof(g_sl_top_cache.nodes);
-                resp->aux0 = 1u;
+            int is_pruned = shrincs_is_exp_pruned_top1(&hw_hash, in);
+            if (is_pruned == 1) {
+                rpc_progress_cb(NULL, "SL_XMSS", 1, 1);
+                status = 0;
+                resp->out_len = 0u;
+                resp->aux0 = 2u;
+            } else if (is_pruned == 0) {
+                rpc_progress_cb(NULL, "SL_XMSS", 0, 512);
+                status = shrincs_build_sl_top_cache(&hw_hash, in, &g_sl_top_cache);
+                if (status == 0 && g_sl_top_cache.valid) {
+                    memcpy(out, g_sl_top_cache.nodes, sizeof(g_sl_top_cache.nodes));
+                    resp->out_len = (uint32_t)sizeof(g_sl_top_cache.nodes);
+                    resp->aux0 = 1u;
+                }
+            } else {
+                status = is_pruned;
             }
         }
     }

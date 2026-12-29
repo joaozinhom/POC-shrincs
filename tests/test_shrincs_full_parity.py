@@ -591,6 +591,126 @@ def test_kef_v20_c_module_matches_krux_pbkdf2_aes256_gcm_byte_for_byte(shrincs_l
     )
 
 
+def test_c_pruned_top1_keygen_sign_and_detection_verify_against_upstream(
+    shrincs_lib, ref_shrincs
+):
+    class _HashBackendC(ctypes.Structure):
+        _fields_ = [
+            ("user_ctx", ctypes.c_void_p),
+            ("hash_one_shot", ctypes.c_void_p),
+            ("hash_chunks", ctypes.c_void_p),
+        ]
+
+    shrincs_lib.shrincs_hash_backend_sw_init.argtypes = [ctypes.POINTER(_HashBackendC)]
+    shrincs_lib.shrincs_hash_backend_sw_init.restype = None
+    shrincs_lib.shrincs_keygen_exp_pruned_top1.argtypes = [
+        ctypes.POINTER(_HashBackendC),
+        ctypes.c_char_p,
+        ctypes.c_uint8,
+        ctypes.c_uint8,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+    ]
+    shrincs_lib.shrincs_keygen_exp_pruned_top1.restype = ctypes.c_int
+    shrincs_lib.shrincs_is_exp_pruned_top1.argtypes = [
+        ctypes.POINTER(_HashBackendC),
+        ctypes.c_char_p,
+    ]
+    shrincs_lib.shrincs_is_exp_pruned_top1.restype = ctypes.c_int
+    shrincs_lib.shrincs_sign_exp_pruned_top1.argtypes = [
+        ctypes.POINTER(_HashBackendC),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    shrincs_lib.shrincs_sign_exp_pruned_top1.restype = ctypes.c_int
+
+    be = _HashBackendC()
+    shrincs_lib.shrincs_hash_backend_sw_init(ctypes.byref(be))
+
+    seed = hashlib.sha512(b"krux-shrincs-pruned-top1-parity").digest()[:48]
+    # Standard key must NOT be detected as pruned_top1
+    rc_std, std_sk, std_pk = _c_keygen(shrincs_lib, seed, 1, 8)
+    assert rc_std == 0
+    assert shrincs_lib.shrincs_is_exp_pruned_top1(ctypes.byref(be), std_sk) == 0
+
+    # Pruned Top-1 keygen -> different sl_root, same sf_root, detected as pruned_top1
+    pruned_sk = ctypes.create_string_buffer(82)
+    pruned_pk = ctypes.create_string_buffer(48)
+    rc_p = shrincs_lib.shrincs_keygen_exp_pruned_top1(
+        ctypes.byref(be), seed, 1, 8, pruned_sk, pruned_pk, None
+    )
+    assert rc_p == 0
+    assert pruned_pk.raw[:16] == std_pk[:16]  # same pk_seed
+    assert pruned_pk.raw[16:32] != std_pk[16:32]  # pruned sl_root differs
+    assert pruned_pk.raw[32:48] == std_pk[32:48]  # same sf_root
+    assert shrincs_lib.shrincs_is_exp_pruned_top1(ctypes.byref(be), pruned_sk.raw) == 1
+
+    # Stateless sign with prune_top1 -> verifies against unmodified C and upstream Python
+    msg = b"pruned top-1 stateless verification test"
+    ctx = b"krux-shrincs-message-v1"
+    sig_buf = ctypes.create_string_buffer(5777)
+    sig_len = ctypes.c_size_t(0)
+    trials = ctypes.c_uint32(0)
+    rc_sl = shrincs_lib.shrincs_sign_exp_pruned_top1(
+        ctypes.byref(be),
+        msg,
+        len(msg),
+        ctx,
+        len(ctx),
+        pruned_sk.raw,
+        0,
+        0,
+        None,
+        None,
+        sig_buf,
+        5777,
+        ctypes.byref(sig_len),
+        ctypes.byref(trials),
+    )
+    assert rc_sl == 0
+    assert sig_len.value == 5777
+    assert trials.value >= 1
+    sl_sig = sig_buf.raw[: sig_len.value]
+    assert sl_sig[0] == 255
+    assert _c_verify(shrincs_lib, msg, sl_sig, ctx, pruned_pk.raw) == 1
+    assert ref_shrincs.shrincs_verify(msg, sl_sig, ctx, pruned_pk.raw) is True
+
+    # Stateful leaf 0 under pruned_top1 key -> verifies against unmodified C and upstream Python
+    rc_sf = shrincs_lib.shrincs_sign_exp_pruned_top1(
+        ctypes.byref(be),
+        msg,
+        len(msg),
+        ctx,
+        len(ctx),
+        pruned_sk.raw,
+        1,
+        0,
+        None,
+        None,
+        sig_buf,
+        5777,
+        ctypes.byref(sig_len),
+        ctypes.byref(trials),
+    )
+    assert rc_sf == 0
+    assert sig_len.value == 660
+    sf_sig = sig_buf.raw[: sig_len.value]
+    assert _c_verify(shrincs_lib, msg, sf_sig, ctx, pruned_pk.raw) == 1
+    assert ref_shrincs.shrincs_verify(msg, sf_sig, ctx, pruned_pk.raw) is True
+
+
 def test_c_uxmss_depth_above_64_matches_pinned_reference_without_shift_ub(
     shrincs_lib, ref_shrincs
 ):

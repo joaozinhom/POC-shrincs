@@ -11,6 +11,7 @@ LDFLAGS := -march=rv64gc -mabi=lp64d -msmall-data-limit=0 -mcmodel=medany \
 BUILD := ../../tests/build
 TARGET := $(BUILD)/k210_shrincs_rpc.elf
 CORE := ../../../src/shrincs_core
+HEADERS := $(wildcard $(CORE)/*.h)
 
 OBJS := $(BUILD)/rpc_start.o \
         $(BUILD)/rpc_main.o \
@@ -28,22 +29,22 @@ $(BUILD):
 $(BUILD)/rpc_start.o: ../../tests/wp1/start_wp1.S | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/rpc_main.o: k210_shrincs_rpc.c | $(BUILD)
+$(BUILD)/rpc_main.o: k210_shrincs_rpc.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/rpc_primitives.o: $(CORE)/primitives.c | $(BUILD)
+$(BUILD)/rpc_primitives.o: $(CORE)/primitives.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/rpc_sha256_sw.o: $(CORE)/sha256_sw.c | $(BUILD)
+$(BUILD)/rpc_sha256_sw.o: $(CORE)/sha256_sw.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/rpc_shrincs.o: $(CORE)/shrincs.c | $(BUILD)
+$(BUILD)/rpc_shrincs.o: $(CORE)/shrincs.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/rpc_p521.o: $(CORE)/p521.c | $(BUILD)
+$(BUILD)/rpc_p521.o: $(CORE)/p521.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/rpc_kef_raw.o: $(CORE)/kef_raw.c | $(BUILD)
+$(BUILD)/rpc_kef_raw.o: $(CORE)/kef_raw.c $(HEADERS) | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS)

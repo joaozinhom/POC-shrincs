@@ -222,7 +222,7 @@ STATIC mp_obj_t mod_shrincs_hkdf_sha256(
 STATIC MP_DEFINE_CONST_FUN_OBJ_KW(mod_shrincs_hkdf_sha256_obj, 1, mod_shrincs_hkdf_sha256);
 
 /*
- * shrincs.keygen(seed, tree_shape=1, tree_depth=8, pure_shrincs=False, progress_cb=None)
+ * shrincs.keygen(seed, tree_shape=1, tree_depth=8, pure_shrincs=False, progress_cb=None, prune_top1=False)
  * -> (seckey_82B, pubkey_48B, p521_priv_66B_or_empty, p521_pub_133B_or_empty, cache_ready)
  */
 STATIC mp_obj_t mod_shrincs_keygen(
@@ -230,13 +230,21 @@ STATIC mp_obj_t mod_shrincs_keygen(
     const mp_obj_t *pos_args,
     mp_map_t *kw_args
 ) {
-    enum { ARG_seed, ARG_tree_shape, ARG_tree_depth, ARG_pure_shrincs, ARG_progress_cb };
+    enum {
+        ARG_seed,
+        ARG_tree_shape,
+        ARG_tree_depth,
+        ARG_pure_shrincs,
+        ARG_progress_cb,
+        ARG_prune_top1,
+    };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_seed, MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = MP_OBJ_NULL } },
         { MP_QSTR_tree_shape, MP_ARG_INT, { .u_int = SHRINCS_POC_FXMSS_SHAPE_BALANCED } },
         { MP_QSTR_tree_depth, MP_ARG_INT, { .u_int = SHRINCS_POC_FXMSS_DEPTH } },
         { MP_QSTR_pure_shrincs, MP_ARG_BOOL, { .u_bool = false } },
         { MP_QSTR_progress_cb, MP_ARG_OBJ, { .u_obj = mp_const_none } },
+        { MP_QSTR_prune_top1, MP_ARG_BOOL, { .u_bool = false } },
     };
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(
@@ -257,6 +265,7 @@ STATIC mp_obj_t mod_shrincs_keygen(
     uint8_t shape = (uint8_t)shape_i;
     uint8_t depth = (uint8_t)depth_i;
     bool pure = args[ARG_pure_shrincs].u_bool;
+    bool prune_top1 = args[ARG_prune_top1].u_bool;
     mp_obj_t cb = args[ARG_progress_cb].u_obj;
     if (cb != mp_const_none && !mp_obj_is_callable(cb)) {
         mp_raise_TypeError("progress_cb must be callable or None");
@@ -277,16 +286,29 @@ STATIC mp_obj_t mod_shrincs_keygen(
 
     shrincs_set_progress_callback(shrincs_progress_trampoline, (void *)cb);
     wdt_feed(WDT_DEVICE_0);
-    int rc = shrincs_keygen(
-        &K210_HW_BACKEND,
-        (const uint8_t *)seed_buf.buf,
-        shape,
-        depth,
-        seckey_out,
-        pubkey_out,
-        use_cache ? &g_bxmss8_cache : NULL,
-        &g_sl_top_cache
-    );
+    int rc;
+    if (prune_top1) {
+        rc = shrincs_keygen_exp_pruned_top1(
+            &K210_HW_BACKEND,
+            (const uint8_t *)seed_buf.buf,
+            shape,
+            depth,
+            seckey_out,
+            pubkey_out,
+            use_cache ? &g_bxmss8_cache : NULL
+        );
+    } else {
+        rc = shrincs_keygen(
+            &K210_HW_BACKEND,
+            (const uint8_t *)seed_buf.buf,
+            shape,
+            depth,
+            seckey_out,
+            pubkey_out,
+            use_cache ? &g_bxmss8_cache : NULL,
+            &g_sl_top_cache
+        );
+    }
     if (rc == SHRINCS_OK && !pure) {
         shrincs_progress_trampoline((void *)cb, "P521_KEYGEN", 0u, 1u);
         rc = p521_keygen_from_seed((const uint8_t *)seed_buf.buf, p521_priv, p521_pub);
@@ -317,11 +339,29 @@ STATIC mp_obj_t mod_shrincs_keygen(
     }
     shrincs_memzero(p521_priv, sizeof(p521_priv));
     tuple_items[4] = mp_obj_new_bool(
-        (use_cache ? (g_bxmss8_cache.valid != 0u) : true) && (g_sl_top_cache.valid != 0u)
+        (use_cache ? (g_bxmss8_cache.valid != 0u) : true) &&
+        (prune_top1 || (g_sl_top_cache.valid != 0u))
     );
     return mp_obj_new_tuple(5, tuple_items);
 }
 STATIC MP_DEFINE_CONST_FUN_OBJ_KW(mod_shrincs_keygen_obj, 1, mod_shrincs_keygen);
+
+/* shrincs.is_pruned_top1(seckey) -> bool */
+STATIC mp_obj_t mod_shrincs_is_pruned_top1(mp_obj_t seckey_obj) {
+    mp_buffer_info_t sk_buf;
+    mp_get_buffer_raise(seckey_obj, &sk_buf, MP_BUFFER_READ);
+    if (sk_buf.len != SHRINCS_SECKEY_BYTES) {
+        mp_raise_ValueError("seckey must be 82 bytes");
+    }
+    wdt_feed(WDT_DEVICE_0);
+    int rc = shrincs_is_exp_pruned_top1(&K210_HW_BACKEND, (const uint8_t *)sk_buf.buf);
+    wdt_feed(WDT_DEVICE_0);
+    if (rc < 0) {
+        raise_shrincs_error("is_pruned_top1", rc);
+    }
+    return mp_obj_new_bool(rc == 1);
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_1(mod_shrincs_is_pruned_top1_obj, mod_shrincs_is_pruned_top1);
 
 /* shrincs.build_sl_cache(seckey, progress_cb=None) -> bool */
 STATIC mp_obj_t mod_shrincs_build_sl_cache(
@@ -401,7 +441,7 @@ STATIC mp_obj_t mod_shrincs_p521_pubkey_from_priv(mp_obj_t priv_obj) {
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(mod_shrincs_p521_pubkey_from_priv_obj, mod_shrincs_p521_pubkey_from_priv);
 
 /*
- * shrincs.sign(seckey, message, ctx=b"", use_stateful=False, state_ctr=0, opt_rand=None, progress_cb=None)
+ * shrincs.sign(seckey, message, ctx=b"", use_stateful=False, state_ctr=0, opt_rand=None, progress_cb=None, prune_top1=False)
  * -> bytes (660B stateful BXMSS-8 or 5777B stateless SLH-DSA)
  */
 STATIC mp_obj_t mod_shrincs_sign(
@@ -417,6 +457,7 @@ STATIC mp_obj_t mod_shrincs_sign(
         ARG_state_ctr,
         ARG_opt_rand,
         ARG_progress_cb,
+        ARG_prune_top1,
     };
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_seckey, MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = MP_OBJ_NULL } },
@@ -426,6 +467,7 @@ STATIC mp_obj_t mod_shrincs_sign(
         { MP_QSTR_state_ctr, MP_ARG_INT, { .u_int = 0 } },
         { MP_QSTR_opt_rand, MP_ARG_OBJ, { .u_obj = mp_const_none } },
         { MP_QSTR_progress_cb, MP_ARG_OBJ, { .u_obj = mp_const_none } },
+        { MP_QSTR_prune_top1, MP_ARG_BOOL, { .u_bool = false } },
     };
     mp_arg_val_t args[MP_ARRAY_SIZE(allowed_args)];
     mp_arg_parse_all(
@@ -461,6 +503,7 @@ STATIC mp_obj_t mod_shrincs_sign(
     if (ctr_i < 0) {
         mp_raise_ValueError("state_ctr must be non-negative");
     }
+    bool prune_top1 = args[ARG_prune_top1].u_bool;
     mp_obj_t cb = args[ARG_progress_cb].u_obj;
     if (cb != mp_const_none && !mp_obj_is_callable(cb)) {
         mp_raise_TypeError("progress_cb must be callable or None");
@@ -476,25 +519,46 @@ STATIC mp_obj_t mod_shrincs_sign(
     }
 
     size_t sig_len = 0u;
+    uint32_t grind_trials = 0u;
     shrincs_memzero(g_sig_buf, sizeof(g_sig_buf));
     shrincs_set_progress_callback(shrincs_progress_trampoline, (void *)cb);
     wdt_feed(WDT_DEVICE_0);
-    int rc = shrincs_sign(
-        &K210_HW_BACKEND,
-        (const uint8_t *)msg_buf.buf,
-        msg_buf.len,
-        (const uint8_t *)ctx_buf.buf,
-        ctx_buf.len,
-        (const uint8_t *)sk_buf.buf,
-        args[ARG_use_stateful].u_bool ? 1 : 0,
-        (uint64_t)ctr_i,
-        opt_rand_ptr,
-        cache_arg,
-        sl_cache_arg,
-        g_sig_buf,
-        sizeof(g_sig_buf),
-        &sig_len
-    );
+    int rc;
+    if (prune_top1) {
+        rc = shrincs_sign_exp_pruned_top1(
+            &K210_HW_BACKEND,
+            (const uint8_t *)msg_buf.buf,
+            msg_buf.len,
+            (const uint8_t *)ctx_buf.buf,
+            ctx_buf.len,
+            (const uint8_t *)sk_buf.buf,
+            args[ARG_use_stateful].u_bool ? 1 : 0,
+            (uint64_t)ctr_i,
+            opt_rand_ptr,
+            cache_arg,
+            g_sig_buf,
+            sizeof(g_sig_buf),
+            &sig_len,
+            &grind_trials
+        );
+    } else {
+        rc = shrincs_sign(
+            &K210_HW_BACKEND,
+            (const uint8_t *)msg_buf.buf,
+            msg_buf.len,
+            (const uint8_t *)ctx_buf.buf,
+            ctx_buf.len,
+            (const uint8_t *)sk_buf.buf,
+            args[ARG_use_stateful].u_bool ? 1 : 0,
+            (uint64_t)ctr_i,
+            opt_rand_ptr,
+            cache_arg,
+            sl_cache_arg,
+            g_sig_buf,
+            sizeof(g_sig_buf),
+            &sig_len
+        );
+    }
     shrincs_set_progress_callback(NULL, NULL);
     wdt_feed(WDT_DEVICE_0);
 
@@ -639,6 +703,7 @@ STATIC const mp_rom_map_elem_t shrincs_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_shrincs) },
     { MP_ROM_QSTR(MP_QSTR_hkdf_sha256), MP_ROM_PTR(&mod_shrincs_hkdf_sha256_obj) },
     { MP_ROM_QSTR(MP_QSTR_keygen), MP_ROM_PTR(&mod_shrincs_keygen_obj) },
+    { MP_ROM_QSTR(MP_QSTR_is_pruned_top1), MP_ROM_PTR(&mod_shrincs_is_pruned_top1_obj) },
     { MP_ROM_QSTR(MP_QSTR_build_sl_cache), MP_ROM_PTR(&mod_shrincs_build_sl_cache_obj) },
     { MP_ROM_QSTR(MP_QSTR_pubkey_from_seckey), MP_ROM_PTR(&mod_shrincs_pubkey_from_seckey_obj) },
     { MP_ROM_QSTR(MP_QSTR_p521_pubkey_from_priv), MP_ROM_PTR(&mod_shrincs_p521_pubkey_from_priv_obj) },

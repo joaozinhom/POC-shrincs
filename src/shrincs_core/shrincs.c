@@ -29,6 +29,7 @@ static inline void emit_progress(const char *stage, uint32_t done, uint32_t tota
 #define ADRS_SF_FXMSS_TREE   18u
 #define ADRS_SF_WOTS_C_PRF   21u
 #define ADRS_SF_WOTS_C_GRIND 22u
+#define ADRS_EXP_SURROGATE   0xFEu
 
 static inline void store_be16(uint8_t out[2], uint16_t v) {
     out[0] = (uint8_t)(v >> 8);
@@ -1634,4 +1635,354 @@ int shrincs_sw_verify(
     shrincs_hash_backend_t sw;
     shrincs_hash_backend_sw_init(&sw);
     return shrincs_verify(&sw, message, message_len, signature, signature_len, ctx, ctx_len, pubkey);
+}
+
+/* ==================== EXPERIMENTAL: Top-Layer Hypertree Pruning (1 Leftmost Path) ==================== */
+
+static void pack_surrogate_adrs(
+    uint8_t adrs[22],
+    uint8_t layer,
+    uint64_t tree_addr,
+    uint32_t node_height,
+    uint32_t node_index
+) {
+    adrs[0] = layer;
+    store_be64(adrs + 1, tree_addr);
+    adrs[9] = ADRS_EXP_SURROGATE;
+    adrs[10] = 0u;
+    adrs[11] = 0u;
+    adrs[12] = 0u;
+    adrs[13] = 0u;
+    adrs[14] = (uint8_t)(node_height >> 24);
+    adrs[15] = (uint8_t)(node_height >> 16);
+    adrs[16] = (uint8_t)(node_height >> 8);
+    adrs[17] = (uint8_t)(node_height);
+    adrs[18] = (uint8_t)(node_index >> 24);
+    adrs[19] = (uint8_t)(node_index >> 16);
+    adrs[20] = (uint8_t)(node_index >> 8);
+    adrs[21] = (uint8_t)(node_index);
+}
+
+static int xmss_pruned_top1_root_and_auth(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t sk_seed[16],
+    const uint8_t pk_seed[16],
+    uint8_t layer,
+    uint64_t tree_addr,
+    uint8_t root_out[16],
+    uint8_t *auth_out /* 9 * 16 bytes if non-NULL */
+) {
+    uint8_t node[16];
+    uint8_t sib[16];
+    uint8_t pair[32];
+    uint8_t adrs[22];
+    uint32_t h;
+
+    /* Only leaf 0 (leftmost) is a genuine WOTS-TW public key. */
+    if (wots_tw_pk_gen(backend, sk_seed, pk_seed, layer, tree_addr, 0u, node) != SHRINCS_OK) {
+        return SHRINCS_ERR_HASH_FAIL;
+    }
+
+    /* All 9 right-sibling subtrees on leaf 0's path are deterministic PRF surrogates. */
+    for (h = 0; h < SHRINCS_SPHX_XMSS_HEIGHT; h++) {
+        pack_surrogate_adrs(adrs, layer, tree_addr, h, 1u);
+        if (hash_prf(backend, pk_seed, sk_seed, adrs, sib) != SHRINCS_OK) {
+            return SHRINCS_ERR_HASH_FAIL;
+        }
+        if (auth_out != NULL) {
+            memcpy(auth_out + h * 16u, sib, 16);
+        }
+        if (root_out != NULL) {
+            memcpy(pair, node, 16);
+            memcpy(pair + 16, sib, 16);
+            shrincs_address_pack(adrs, layer, tree_addr, ADRS_SL_XMSS_TREE, 0u, h + 1u, 0u);
+            if (tweak_hash_n(backend, pk_seed, adrs, pair, 32, node) != SHRINCS_OK) {
+                return SHRINCS_ERR_HASH_FAIL;
+            }
+        }
+    }
+
+    if (root_out != NULL) {
+        memcpy(root_out, node, 16);
+    }
+    return SHRINCS_OK;
+}
+
+static int hypertree_sign_pruned_top1(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t msg_in[16],
+    const uint8_t sk_seed[16],
+    const uint8_t pk_seed[16],
+    uint64_t tree_index,
+    uint32_t leaf_index,
+    uint8_t sig_out[SHRINCS_HYPERTREE_SIG_BYTES]
+) {
+    uint8_t cur_msg[16];
+    uint8_t next_root[16];
+    uint32_t j;
+
+    memcpy(cur_msg, msg_in, 16);
+    for (j = 0; j < SHRINCS_SPHX_LAYERS; j++) {
+        uint8_t *layer_sig = sig_out + j * SHRINCS_XMSS_SIG_BYTES;
+        if (j + 1u < SHRINCS_SPHX_LAYERS) {
+            if (wots_tw_sign(backend, cur_msg, sk_seed, pk_seed, (uint8_t)j, tree_index, leaf_index, layer_sig) != SHRINCS_OK) {
+                return SHRINCS_ERR_HASH_FAIL;
+            }
+            if (xmss_treehash_and_auth(
+                    backend, sk_seed, pk_seed, (uint8_t)j, tree_index, 1, leaf_index,
+                    next_root, layer_sig + SHRINCS_WOTS_TW_CHAINS * 16u, NULL
+                ) != SHRINCS_OK) {
+                return SHRINCS_ERR_HASH_FAIL;
+            }
+            memcpy(cur_msg, next_root, 16);
+            leaf_index = (uint32_t)(tree_index & ((1u << SHRINCS_SPHX_XMSS_HEIGHT) - 1u));
+            tree_index >>= SHRINCS_SPHX_XMSS_HEIGHT;
+        } else {
+            uint8_t adrs[22];
+            uint32_t h;
+            if (tree_index != 0u || leaf_index != 0u) {
+                return SHRINCS_ERR_INVALID_ARG;
+            }
+            if (wots_tw_sign(backend, cur_msg, sk_seed, pk_seed, (uint8_t)j, 0u, 0u, layer_sig) != SHRINCS_OK) {
+                return SHRINCS_ERR_HASH_FAIL;
+            }
+            /* Populate auth path directly from the 9 deterministic subtree surrogates. */
+            for (h = 0; h < SHRINCS_SPHX_XMSS_HEIGHT; h++) {
+                pack_surrogate_adrs(adrs, (uint8_t)j, 0u, h, 1u);
+                if (hash_prf(backend, pk_seed, sk_seed, adrs, layer_sig + SHRINCS_WOTS_TW_CHAINS * 16u + h * 16u) != SHRINCS_OK) {
+                    return SHRINCS_ERR_HASH_FAIL;
+                }
+            }
+        }
+        emit_progress("HYPERTREE", j + 1u, SHRINCS_SPHX_LAYERS);
+    }
+    return SHRINCS_OK;
+}
+
+int shrincs_keygen_exp_pruned_top1(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t seed[SHRINCS_SEED_BYTES],
+    uint8_t tree_shape,
+    uint8_t tree_depth,
+    uint8_t seckey_out[SHRINCS_SECKEY_BYTES],
+    uint8_t pubkey_out[SHRINCS_PUBKEY_BYTES],
+    shrincs_bxmss8_cache_t *optional_cache
+) {
+    const uint8_t *sk_seed;
+    const uint8_t *sk_prf;
+    const uint8_t *pk_seed;
+    uint8_t sl_root[16];
+    uint8_t sf_root[16];
+    int rc;
+
+    if (backend == NULL || seed == NULL || seckey_out == NULL || pubkey_out == NULL) {
+        return SHRINCS_ERR_INVALID_ARG;
+    }
+    rc = validate_fxmss_structure(tree_shape, tree_depth);
+    if (rc != SHRINCS_OK) {
+        return rc;
+    }
+    if (optional_cache != NULL) {
+        optional_cache->valid = 0;
+    }
+
+    sk_seed = seed;
+    sk_prf = seed + 16;
+    pk_seed = seed + 32;
+
+    rc = xmss_pruned_top1_root_and_auth(
+        backend, sk_seed, pk_seed, (uint8_t)(SHRINCS_SPHX_LAYERS - 1u), 0u, sl_root, NULL
+    );
+    if (rc != SHRINCS_OK) {
+        return rc;
+    }
+    emit_progress("SL_XMSS", 1u, 1u);
+
+    if (tree_shape == SHRINCS_FXMSS_SHAPE_BALANCED) {
+        rc = fxmss_balanced_node_and_cache(
+            backend, sk_seed, pk_seed, tree_depth, SHRINCS_FXMSS_HEIGHT, 0, sf_root, optional_cache
+        );
+    } else {
+        rc = fxmss_unbalanced_node(
+            backend, sk_seed, pk_seed, tree_depth, SHRINCS_FXMSS_HEIGHT, 0, sf_root
+        );
+    }
+    if (rc != SHRINCS_OK) {
+        return rc;
+    }
+
+    memcpy(seckey_out, sk_seed, 16);
+    memcpy(seckey_out + 16, sk_prf, 16);
+    memcpy(seckey_out + 32, pk_seed, 16);
+    memcpy(seckey_out + 48, sl_root, 16);
+    seckey_out[64] = tree_shape;
+    seckey_out[65] = tree_depth;
+    memcpy(seckey_out + 66, sf_root, 16);
+
+    memcpy(pubkey_out, pk_seed, 16);
+    memcpy(pubkey_out + 16, sl_root, 16);
+    memcpy(pubkey_out + 32, sf_root, 16);
+    return SHRINCS_OK;
+}
+
+int shrincs_is_exp_pruned_top1(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t seckey[SHRINCS_SECKEY_BYTES]
+) {
+    uint8_t computed_root[16];
+    int rc;
+
+    if (backend == NULL || seckey == NULL) {
+        return SHRINCS_ERR_INVALID_ARG;
+    }
+    rc = xmss_pruned_top1_root_and_auth(
+        backend, seckey, seckey + 32, (uint8_t)(SHRINCS_SPHX_LAYERS - 1u),
+        0u, computed_root, NULL
+    );
+    if (rc != SHRINCS_OK) {
+        return rc;
+    }
+    return (memcmp(computed_root, seckey + 48, 16) == 0) ? 1 : 0;
+}
+
+int shrincs_sign_exp_pruned_top1(
+    const shrincs_hash_backend_t *backend,
+    const uint8_t *message,
+    size_t message_len,
+    const uint8_t *ctx,
+    size_t ctx_len,
+    const uint8_t seckey[SHRINCS_SECKEY_BYTES],
+    int use_state_ctr,
+    uint64_t state_ctr,
+    const uint8_t *opt_rand_16,
+    const shrincs_bxmss8_cache_t *optional_cache,
+    uint8_t *sig_out,
+    size_t sig_out_cap,
+    size_t *sig_len_out,
+    uint32_t *grind_trials_out
+) {
+    const uint8_t *sk_seed;
+    const uint8_t *sk_prf;
+    const uint8_t *pk_seed;
+    const uint8_t *sl_root;
+    const uint8_t *sf_root;
+    uint8_t tree_shape;
+    uint8_t tree_depth;
+    uint64_t leaf_index = 0;
+    uint8_t leaf_height = 0;
+    uint8_t ctx_hdr[2];
+    uint8_t r_base[16];
+    uint8_t r[16];
+    uint8_t msg_digest[32];
+    uint8_t fors_pk[16];
+    uint64_t tree_idx = 0;
+    uint32_t leaf_idx = 0;
+    uint32_t trial;
+    int found = 0;
+    const uint8_t *rand_ptr;
+    shrincs_chunk_t sl_chunks[4];
+    int rc;
+
+    if (grind_trials_out != NULL) {
+        *grind_trials_out = 0u;
+    }
+    if (backend == NULL || seckey == NULL || sig_out == NULL || sig_len_out == NULL ||
+        (message == NULL && message_len > 0) || (ctx == NULL && ctx_len > 0)) {
+        return SHRINCS_ERR_INVALID_ARG;
+    }
+    if (ctx_len > SHRINCS_MAX_CTX_BYTES) {
+        return SHRINCS_ERR_CTX_TOO_LONG;
+    }
+
+    tree_shape = seckey[64];
+    tree_depth = seckey[65];
+    rc = validate_fxmss_structure(tree_shape, tree_depth);
+    if (rc != SHRINCS_OK) {
+        return rc;
+    }
+
+    /* Stateful FXMSS path is unchanged by hypertree pruning. */
+    if (sf_leaf_select(tree_shape, tree_depth, use_state_ctr, state_ctr, &leaf_index, &leaf_height)) {
+        return shrincs_sign(
+            backend, message, message_len, ctx, ctx_len, seckey,
+            use_state_ctr, state_ctr, opt_rand_16, optional_cache, NULL,
+            sig_out, sig_out_cap, sig_len_out
+        );
+    }
+
+    if (sig_out_cap < SHRINCS_SL_SIG_BYTES) {
+        return SHRINCS_ERR_BUF_TOO_SMALL;
+    }
+
+    sk_seed = seckey;
+    sk_prf = seckey + 16;
+    pk_seed = seckey + 32;
+    sl_root = seckey + 48;
+    sf_root = seckey + 66;
+    rand_ptr = (opt_rand_16 != NULL) ? opt_rand_16 : pk_seed;
+
+    ctx_hdr[0] = 0u;
+    ctx_hdr[1] = (uint8_t)ctx_len;
+    sl_chunks[0].data = ctx_hdr;
+    sl_chunks[0].len = 2;
+    sl_chunks[1].data = ctx;
+    sl_chunks[1].len = ctx_len;
+    sl_chunks[2].data = sf_root;
+    sl_chunks[2].len = 16;
+    sl_chunks[3].data = message;
+    sl_chunks[3].len = message_len;
+
+    rc = prf_msg_sl_chunks(backend, sk_prf, rand_ptr, sl_chunks, 4, r_base);
+    if (rc != SHRINCS_OK) {
+        return rc;
+    }
+
+    /* Grind R until top-layer (layer 4) leaf index == 0 (leftmost path). */
+    for (trial = 0; trial < SHRINCS_EXP_PRUNE_TOP1_MAX_GRIND; trial++) {
+        memcpy(r, r_base, 16);
+        r[12] ^= (uint8_t)(trial >> 24);
+        r[13] ^= (uint8_t)(trial >> 16);
+        r[14] ^= (uint8_t)(trial >> 8);
+        r[15] ^= (uint8_t)(trial);
+
+        rc = h_msg_sl_chunks(backend, r, pk_seed, sl_root, sl_chunks, 4, msg_digest);
+        if (rc != SHRINCS_OK) {
+            return rc;
+        }
+        tree_idx = load_be_var(msg_digest + SHRINCS_FORS_DIGEST_BYTES, 5) & ((1ULL << 36) - 1ULL);
+        if (((tree_idx >> 27) & 0x1FFULL) == 0ULL) {
+            leaf_idx = (uint32_t)(load_be_var(msg_digest + SHRINCS_FORS_DIGEST_BYTES + 5, 2) & ((1u << 9) - 1u));
+            found = 1;
+            if (grind_trials_out != NULL) {
+                *grind_trials_out = trial + 1u;
+            }
+            break;
+        }
+    }
+    if (!found) {
+        return SHRINCS_ERR_GRIND_EXHAUSTED;
+    }
+
+    sig_out[0] = SHRINCS_FXMSS_HEIGHT;
+    memcpy(sig_out + 1, r, 16);
+
+    rc = fors_sign_and_pk(
+        backend, msg_digest, sk_seed, pk_seed, 0, tree_idx, leaf_idx,
+        sig_out + 17, fors_pk
+    );
+    if (rc != SHRINCS_OK) {
+        shrincs_memzero(sig_out, SHRINCS_SL_SIG_BYTES);
+        return rc;
+    }
+    rc = hypertree_sign_pruned_top1(
+        backend, fors_pk, sk_seed, pk_seed, tree_idx, leaf_idx,
+        sig_out + 17 + SHRINCS_FORS_SIG_BYTES
+    );
+    if (rc != SHRINCS_OK) {
+        shrincs_memzero(sig_out, SHRINCS_SL_SIG_BYTES);
+        return rc;
+    }
+
+    *sig_len_out = SHRINCS_SL_SIG_BYTES;
+    return SHRINCS_OK;
 }

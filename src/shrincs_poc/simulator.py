@@ -144,6 +144,7 @@ class SimulatorApp:
         self.key_fingerprint = None
         self.key_bxmss8_cache = None
         self.key_sl_top_cache = None
+        self.key_prune_top1 = False
         self.stateful_allowed = False
         self.leaf_counter = 0
 
@@ -246,7 +247,19 @@ class SimulatorApp:
 
     # ==================== Key Creation / Load / Backup ====================
 
-    def create_key(self):
+    def show_keygen_profile(self):
+        from .pages import KeygenProfile
+
+        result = KeygenProfile(self.ctx, self).run()
+        return 0 if result == 0 else result
+
+    def create_key_standard(self):
+        return self.create_key(prune_top1=False)
+
+    def create_key_pruned_top1(self):
+        return self.create_key(prune_top1=True)
+
+    def create_key(self, prune_top1: bool = False):
         """Multi-frame camera entropy (Krux CameraEntropy) -> K210 HKDF + BXMSS-8 keygen."""
         frame_digests = []
         camera = getattr(self.ctx, "camera", None)
@@ -276,7 +289,10 @@ class SimulatorApp:
             seed_res.seed,
             POC_FXMSS_SHAPE_BALANCED,
             POC_FXMSS_DEPTH,
-            progress_cb=self._make_progress_cb("K210 Keygen (HW SHA)"),
+            progress_cb=self._make_progress_cb(
+                "K210 Keygen (Pruned)" if prune_top1 else "K210 Keygen (HW SHA)"
+            ),
+            prune_top1=prune_top1,
         )
         keygen_ms = _elapsed_ms(t_keygen_start)
 
@@ -287,6 +303,7 @@ class SimulatorApp:
         self.key_fingerprint = kg.fingerprint
         self.key_bxmss8_cache = kg.bxmss8_cache
         self.key_sl_top_cache = kg.sl_top_cache
+        self.key_prune_top1 = bool(prune_top1)
         self.stateful_allowed = True
         self.leaf_counter = 0
         self.logged_in = True
@@ -294,14 +311,18 @@ class SimulatorApp:
 
         fp_hex = kg.fingerprint.hex()[:16]
         BACKEND_LOGGER.info(
-            "Keygen complete: fp=%s keygen_ms=%d minstret=%d",
+            "Keygen complete: fp=%s prune_top1=%s keygen_ms=%d minstret=%d",
             fp_hex,
+            prune_top1,
             keygen_ms,
             kg.minstret,
         )
+        ready_hdr = (
+            "Key Ready (Pruned Top-1)" if prune_top1 else "Key Ready (256 leaves)"
+        )
         self._show_timed_result(
-            "Key Ready (256 leaves)\nFP: %s\nKeygen: %s\n\nPress to continue"
-            % (fp_hex, format_elapsed_ms(keygen_ms))
+            "%s\nFP: %s\nKeygen: %s\n\nPress to continue"
+            % (ready_hdr, fp_hex, format_elapsed_ms(keygen_ms))
         )
         return 1
 
@@ -381,6 +402,7 @@ class SimulatorApp:
         )
         cache_ms = _elapsed_ms(t_cache_start)
         self.key_sl_top_cache = sl_cache_res.sl_top_cache
+        self.key_prune_top1 = bool(sl_cache_res.prune_top1)
         # Spec safety rule: restored static backup MUST start stateless-only!
         self.stateful_allowed = False
         self.logged_in = True
@@ -388,16 +410,23 @@ class SimulatorApp:
 
         fp_hex = self.key_fingerprint.hex()[:16]
         BACKEND_LOGGER.info(
-            "Restore complete: fp=%s cache_ms=%d dec_minstret=%d cache_minstret=%d",
+            "Restore complete: fp=%s prune_top1=%s cache_ms=%d dec_minstret=%d cache_minstret=%d",
             fp_hex,
+            self.key_prune_top1,
             cache_ms,
             dec.minstret,
             sl_cache_res.minstret,
         )
-        self._show_timed_result(
-            "Loaded (STATELESS-ONLY)\nFP: %s\nSL Cache: %s\n\nPress to continue"
-            % (fp_hex, format_elapsed_ms(cache_ms))
-        )
+        if self.key_prune_top1:
+            self._show_timed_result(
+                "Loaded (STATELESS-ONLY)\nPruned Top-1 (2^31)\nFP: %s\n\nPress to continue"
+                % fp_hex
+            )
+        else:
+            self._show_timed_result(
+                "Loaded (STATELESS-ONLY)\nFP: %s\nSL Cache: %s\n\nPress to continue"
+                % (fp_hex, format_elapsed_ms(cache_ms))
+            )
         return 1
 
     def show_public_key(self):
@@ -513,6 +542,8 @@ class SimulatorApp:
         )
         sign_title = "K210 Sign (SF)" if use_sf else "K210 Sign (SL)"
         t_sign_wall = time.monotonic()
+        bxmss8_cache_arg = self.key_bxmss8_cache if use_sf else None
+        prune_top1 = bool(getattr(self, "key_prune_top1", False))
         if self._sign_hybrid:
             res = self.bridge.sign_hybrid_p521(
                 self.key_seckey,
@@ -523,9 +554,10 @@ class SimulatorApp:
                 use_stateful=use_sf,
                 use_flash_store_then_sign=use_sf,
                 state_ctr=self.leaf_counter,
-                bxmss8_cache=self.key_bxmss8_cache,
+                bxmss8_cache=bxmss8_cache_arg,
                 sl_top_cache=getattr(self, "key_sl_top_cache", None),
                 progress_cb=self._make_progress_cb(f"{sign_title}+P521"),
+                prune_top1=prune_top1,
             )
             env_mode = (
                 MODE_HYBRID_P521_STATEFUL
@@ -541,9 +573,10 @@ class SimulatorApp:
                 use_stateful=use_sf,
                 use_flash_store_then_sign=use_sf,
                 state_ctr=self.leaf_counter,
-                bxmss8_cache=self.key_bxmss8_cache,
+                bxmss8_cache=bxmss8_cache_arg,
                 sl_top_cache=getattr(self, "key_sl_top_cache", None),
                 progress_cb=self._make_progress_cb(sign_title),
+                prune_top1=prune_top1,
             )
             env_mode = (
                 MODE_SHRINCS_STATEFUL if res.was_stateful else MODE_SHRINCS_STATELESS
@@ -583,6 +616,8 @@ class SimulatorApp:
                 "backend": res.backend,
                 "hybrid_p521": self._sign_hybrid,
                 "was_stateful": res.was_stateful,
+                "prune_top1": prune_top1,
+                "grind_trials": res.grind_trials,
                 "used_leaf_ctr": res.used_leaf_ctr,
                 "new_flash_ctr": res.new_flash_ctr,
                 "self_verified": res.self_verified,
@@ -618,7 +653,7 @@ class SimulatorApp:
         sig_kind = (
             "Stateful #%d" % res.used_leaf_ctr
             if res.was_stateful
-            else "Stateless SLH-DSA"
+            else ("Stateless Pruned" if prune_top1 else "Stateless SLH-DSA")
         )
         if self._sign_hybrid:
             timing_text = (

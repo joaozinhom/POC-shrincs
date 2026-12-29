@@ -5,6 +5,11 @@ LOGIN_LABELS = (
     "UI preview (no key)",
     "Shutdown",
 )
+KEYGEN_PROFILE_LABELS = (
+    "Standard (2^40 SL)",
+    "Pruned Top-1 (2^31)",
+    "Back",
+)
 HOME_LABELS = (
     "Backup SHRINCS key",
     "Public key",

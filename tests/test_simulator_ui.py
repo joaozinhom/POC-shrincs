@@ -7,6 +7,7 @@ from unittest import mock
 
 from shrincs_poc.ui_tree import (
     HOME_LABELS,
+    KEYGEN_PROFILE_LABELS,
     LOGIN_LABELS,
     MESSAGE_SOURCE_LABELS,
     SIGN_LABELS,
@@ -67,6 +68,30 @@ class SimulatorUiTests(unittest.TestCase):
 
     def test_sign_menu_is_shrincs_message_hybrid_p521_then_back(self):
         self.assertEqual(SIGN_LABELS, ("SHRINCS Message", "SHRINCS + P-521", "Back"))
+
+    def test_keygen_profile_menu_labels_and_callbacks(self):
+        from shrincs_poc.pages import KeygenProfile
+
+        self.assertEqual(
+            KEYGEN_PROFILE_LABELS,
+            ("Standard (2^40 SL)", "Pruned Top-1 (2^31)", "Back"),
+        )
+
+        app = mock.Mock()
+        app.running = True
+        app.create_key_standard.return_value = 1
+        app.create_key_pruned_top1.return_value = 1
+        app.show_login.return_value = 0
+
+        page = KeygenProfile(mock.Mock(), app)
+        page.ctx.input.next_action.side_effect = ["select"]
+        self.assertEqual(page.run(), 1)
+        app.create_key_standard.assert_called_once()
+
+        page = KeygenProfile(mock.Mock(), app)
+        page.ctx.input.next_action.side_effect = ["next", "select"]
+        self.assertEqual(page.run(), 1)
+        app.create_key_pruned_top1.assert_called_once()
 
     def test_sign_mode_menu_labels_and_stateful_disable_behavior(self):
         from shrincs_poc.pages import SignMode

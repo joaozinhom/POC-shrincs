@@ -114,7 +114,15 @@ def _random_iv12(seckey, entropy):
 class ShrincsSession:
     """In-RAM active key session (cleared on logout/shutdown)."""
 
-    def __init__(self, seckey, pubkey, p521_priv, p521_pub, restored_backup=False):
+    def __init__(
+        self,
+        seckey,
+        pubkey,
+        p521_priv,
+        p521_pub,
+        restored_backup=False,
+        prune_top1=False,
+    ):
         self.seckey = seckey
         self.pubkey = pubkey
         self.p521_priv = p521_priv or b""
@@ -122,6 +130,7 @@ class ShrincsSession:
         self.fingerprint = _sha256_bytes(pubkey)
         self.fp_hex = hex_encode(self.fingerprint)
         self.restored_backup = restored_backup
+        self.prune_top1 = bool(prune_top1)
 
     @property
     def has_p521(self):
@@ -345,6 +354,19 @@ class ShrincsLoginPage(ShrincsBasePage):
         return self.session
 
     def create_key(self):
+        profile_menu = Menu(
+            self.ctx,
+            [
+                ("Standard (2^40 SL)", lambda: 1),
+                ("Pruned Top-1 (2^31)", lambda: 2),
+            ],
+            back_status=lambda: None,
+        )
+        _, profile_choice = profile_menu.run_loop()
+        if profile_choice is None:
+            return MENU_CONTINUE
+        prune_top1 = profile_choice == 2
+
         self.ctx.display.clear()
         self.ctx.display.draw_centered_text(
             "SHRINCS POC Keygen\n\nCapture 2 camera frames\nfor 48-byte HKDF seed.\n\nResearch-only BXMSS-8\n(256 stateful leaves)"
@@ -374,7 +396,10 @@ class ShrincsLoginPage(ShrincsBasePage):
         del frames
         gc.collect()
 
-        progress = ProgressRenderer(self.ctx, "Keygen BXMSS-8 + P-521")
+        progress = ProgressRenderer(
+            self.ctx,
+            "Keygen Pruned + P-521" if prune_top1 else "Keygen BXMSS-8 + P-521",
+        )
         t_keygen_start = time.ticks_ms()
         seckey, pubkey, p521_priv, p521_pub, _ = shrincs.keygen(
             seed,
@@ -382,6 +407,7 @@ class ShrincsLoginPage(ShrincsBasePage):
             shrincs.FXMSS_DEPTH,
             False,
             progress,
+            prune_top1,
         )
         keygen_ms = _elapsed_ms(t_keygen_start)
         del seed
@@ -391,11 +417,19 @@ class ShrincsLoginPage(ShrincsBasePage):
         init_state(pubkey, _sha256_bytes, base_dir=FLASH_DIR)
 
         self.session = ShrincsSession(
-            seckey, pubkey, p521_priv, p521_pub, restored_backup=False
+            seckey,
+            pubkey,
+            p521_priv,
+            p521_pub,
+            restored_backup=False,
+            prune_top1=prune_top1,
+        )
+        ready_hdr = (
+            "Key Ready (Pruned Top-1)" if prune_top1 else "Key Ready (256 leaves)"
         )
         self._show_timed_result(
-            "Key Ready (256 leaves)\nFP: %s\nKeygen: %s\n\nPress to continue"
-            % (self.session.fp_hex[:16], format_elapsed_ms(keygen_ms))
+            "%s\nFP: %s\nKeygen: %s\n\nPress to continue"
+            % (ready_hdr, self.session.fp_hex[:16], format_elapsed_ms(keygen_ms))
         )
         return MENU_EXIT
 
@@ -453,22 +487,36 @@ class ShrincsLoginPage(ShrincsBasePage):
             seckey, p521_priv = unpack_key_backup_plaintext(plain)
             pubkey = shrincs.pubkey_from_seckey(seckey)
             p521_pub = shrincs.p521_pubkey_from_priv(p521_priv) if p521_priv else b""
-            progress = ProgressRenderer(self.ctx, "Caching SL top tree")
-            t_cache_start = time.ticks_ms()
-            shrincs.build_sl_cache(seckey, progress)
-            cache_ms = _elapsed_ms(t_cache_start)
+            is_pruned = bool(shrincs.is_pruned_top1(seckey))
+            cache_ms = 0
+            if not is_pruned:
+                progress = ProgressRenderer(self.ctx, "Caching SL top tree")
+                t_cache_start = time.ticks_ms()
+                shrincs.build_sl_cache(seckey, progress)
+                cache_ms = _elapsed_ms(t_cache_start)
         except Exception as e:
             self.flash_error("Load failed:\n%s" % str(e))
             return MENU_CONTINUE
 
         # Security boundary: restored backups ALWAYS start stateless-only!
         self.session = ShrincsSession(
-            seckey, pubkey, p521_priv, p521_pub, restored_backup=True
+            seckey,
+            pubkey,
+            p521_priv,
+            p521_pub,
+            restored_backup=True,
+            prune_top1=is_pruned,
         )
-        self._show_timed_result(
-            "Loaded (STATELESS-ONLY)\nFP: %s\nSL Cache: %s\n\nPress to continue"
-            % (self.session.fp_hex[:16], format_elapsed_ms(cache_ms))
-        )
+        if is_pruned:
+            self._show_timed_result(
+                "Loaded (STATELESS-ONLY)\nPruned Top-1 (2^31)\nFP: %s\n\nPress to continue"
+                % self.session.fp_hex[:16]
+            )
+        else:
+            self._show_timed_result(
+                "Loaded (STATELESS-ONLY)\nFP: %s\nSL Cache: %s\n\nPress to continue"
+                % (self.session.fp_hex[:16], format_elapsed_ms(cache_ms))
+            )
         return MENU_EXIT
 
 
@@ -516,9 +564,10 @@ class ShrincsHomePage(ShrincsBasePage):
     def state_status(self):
         self.ctx.display.clear()
         self.ctx.display.draw_centered_text(
-            "SHRINCS BXMSS-8 POC\nFP: %s\n\n%s\n\nP-521: %s"
+            "SHRINCS BXMSS-8 POC\nFP: %s\nProfile: %s\n\n%s\n\nP-521: %s"
             % (
                 self.session.fp_hex[:16],
+                "Pruned Top-1" if self.session.prune_top1 else "Standard",
                 self._state_summary(),
                 "Enabled" if self.session.has_p521 else "None",
             )
@@ -733,7 +782,11 @@ class ShrincsHomePage(ShrincsBasePage):
                 base_dir=FLASH_DIR,
             )
 
-        sig_kind = "Stateful #%d" % used_ctr if use_stateful else "Stateless SLH-DSA"
+        sig_kind = (
+            "Stateful #%d" % used_ctr
+            if use_stateful
+            else ("Stateless Pruned" if self.session.prune_top1 else "Stateless SLH-DSA")
+        )
         progress = ProgressRenderer(self.ctx, "Signing (%s)" % sig_kind)
         try:
             t_sign_start = time.ticks_ms()
@@ -745,6 +798,7 @@ class ShrincsHomePage(ShrincsBasePage):
                 used_ctr,
                 None,
                 progress,
+                self.session.prune_top1,
             )
             shrincs_sign_ms = _elapsed_ms(t_sign_start)
             p521_sig = None
@@ -883,6 +937,7 @@ class ShrincsHomePage(ShrincsBasePage):
                     "schema": "krux-shrincs-hw-v1",
                     "hybrid_p521": hybrid,
                     "stateful": use_stateful,
+                    "prune_top1": self.session.prune_top1,
                     "used_leaf_ctr": used_ctr if use_stateful else None,
                     "new_flash_ctr": new_ctr,
                     "pubkey_hex": hex_encode(self.session.pubkey),

@@ -15,6 +15,7 @@ from shrincs_poc.pages import (
     MENU_EXIT,
     MENU_SHUTDOWN,
     Home,
+    KeygenProfile,
     Login,
     Menu,
     MessageSource,
@@ -25,6 +26,7 @@ from shrincs_poc.pages import (
 from shrincs_poc.qr_decoder import install_qr_decoder
 from shrincs_poc.ui_tree import (
     HOME_LABELS,
+    KEYGEN_PROFILE_LABELS,
     LOGIN_LABELS,
     MESSAGE_SOURCE_LABELS,
     SIGN_LABELS,
@@ -97,6 +99,7 @@ def test_menu_touch_out_of_bounds_is_ignored_until_valid_action(mocker):
     "page_cls,expected_title,expected_labels",
     [
         (Login, "Login", LOGIN_LABELS),
+        (KeygenProfile, "Key profile", KEYGEN_PROFILE_LABELS),
         (Home, "Home", HOME_LABELS),
         (Sign, "Sign", SIGN_LABELS),
         (SignMode, "Sign mode", SIGN_MODE_LABELS),
@@ -645,3 +648,263 @@ def test_simulator_fresh_key_can_choose_stateless_without_burning_leaf_then_stat
     assert app.leaf_counter == 1
     sf_text = app.ctx.display.draw_centered_text.call_args[0][0]
     assert "Signed (Stateful #0)" in sf_text
+
+
+def test_simulator_stateless_sign_omits_unused_bxmss8_cache(mocker, tmp_path):
+    from shrincs_poc.device_bridge import NativeCBridge
+    from shrincs_poc.simulator import SimulatorApp
+
+    app = SimulatorApp.__new__(SimulatorApp)
+    app.ctx = mocker.Mock()
+    app.ctx.input.wait_for_button.return_value = "select"
+    app.running = True
+    app.error = None
+    app.logged_in = False
+    app.sd_dir = tmp_path / "sd"
+    app.kef_path = app.sd_dir / "shrincs_key.kef"
+    app.bridge = NativeCBridge()
+    app.key_seckey = None
+    app.key_pubkey = None
+    app.key_p521_priv = None
+    app.key_p521_pub = None
+    app.key_fingerprint = None
+    app.key_bxmss8_cache = None
+    app.key_sl_top_cache = None
+    app.stateful_allowed = False
+    app.leaf_counter = 0
+    app._sign_hybrid = False
+    app._sign_stateful = False
+    app.last_exported_envelope_path = None
+    app.last_message_bytes = b""
+    app.login = mocker.Mock()
+    app.home = mocker.Mock()
+    app.current = app.login
+
+    assert app.create_key() == 1
+    assert app.key_bxmss8_cache is not None
+    assert app.key_sl_top_cache is not None
+
+    sign_spy = mocker.spy(app.bridge, "sign_shrincs")
+    app._sign_stateful = False
+    assert app.load_message_sd() == 0
+    kwargs = sign_spy.call_args.kwargs
+    assert kwargs["use_stateful"] is False
+    assert kwargs["bxmss8_cache"] is None
+    assert kwargs["sl_top_cache"] == app.key_sl_top_cache
+
+
+def test_k210_bridge_ensure_firmware_rebuilds_when_elf_is_stale(mocker, tmp_path):
+    import os
+    from shrincs_poc import device_bridge
+
+    fake_elf = tmp_path / "k210_shrincs_rpc.elf"
+    fake_elf.write_bytes(b"old-elf")
+    fake_src = tmp_path / "shrincs.c"
+    fake_src.write_text("// updated", encoding="utf-8")
+
+    # Source is 100s newer than ELF -> must rebuild
+    os.utime(fake_elf, (1000, 1000))
+    os.utime(fake_src, (1100, 1100))
+
+    mocker.patch.object(device_bridge, "RPC_ELF", fake_elf)
+    mocker.patch.object(device_bridge, "_rpc_firmware_sources", return_value=[fake_src])
+    run_mock = mocker.patch("shrincs_poc.device_bridge.subprocess.run")
+
+    bridge = device_bridge.K210EmulatorBridge(
+        elf_path=fake_elf, state_sector_path=tmp_path / "flash.bin"
+    )
+    bridge.ensure_firmware()
+    run_mock.assert_called_once()
+
+    # When ELF is newer than all sources -> must NOT rebuild
+    run_mock.reset_mock()
+    os.utime(fake_elf, (1200, 1200))
+    bridge.ensure_firmware()
+    run_mock.assert_not_called()
+
+
+def test_k210_bridge_sign_timing_excludes_renode_teardown_after_rpc_done(
+    mocker, tmp_path
+):
+    import os
+    import struct
+    from shrincs_poc import device_bridge
+
+    fake_elf = tmp_path / "k210_shrincs_rpc.elf"
+    fake_elf.write_bytes(b"elf")
+    fake_renode = tmp_path / "renode"
+    fake_renode.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    now = [10.0]
+    mocker.patch("shrincs_poc.device_bridge.time.monotonic", side_effect=lambda: now[0])
+
+    def make_fake_popen(lines_with_deltas, out_payload, aux):
+        def _popen(cmd, env=None, **kwargs):
+            resp_path = env["K210_RESP_PATH"]
+            hdr = struct.pack(
+                "<IiQIIIII",
+                device_bridge.RPC_RESP_MAGIC,
+                0,
+                123456,
+                len(out_payload),
+                *aux,
+            )
+
+            def _stream():
+                for line, dt in lines_with_deltas:
+                    now[0] += dt
+                    yield line
+
+            proc = mocker.Mock()
+            proc.stdout = _stream()
+            proc.returncode = 0
+
+            def _wait():
+                # Simulate 5.0 seconds of Renode teardown/exit after KRUX_RPC_DONE
+                now[0] += 5.0
+                with open(resp_path, "wb") as f:
+                    f.write(hdr + out_payload)
+                return 0
+
+            proc.wait.side_effect = _wait
+            return proc
+
+        return _popen
+
+    bridge = device_bridge.K210EmulatorBridge(
+        renode_bin=fake_renode,
+        elf_path=fake_elf,
+        state_sector_path=tmp_path / "flash.bin",
+    )
+    mocker.patch.object(bridge, "ensure_firmware")
+
+    # Pure SHRINCS stateless: FORS->SELF_VERIFY=1.20s, SELF_VERIFY->DONE=0.04s, teardown=5.0s
+    sig = b"\xff" + b"\xab" * 5776
+    out = struct.pack("<I", len(sig)) + sig
+    mocker.patch(
+        "shrincs_poc.device_bridge.subprocess.Popen",
+        side_effect=make_fake_popen(
+            [
+                ("KRUX_PROG stage=FORS done=0 total=10\n", 0.10),
+                ("KRUX_PROG stage=HYPERTREE done=5 total=5\n", 1.10),
+                ("KRUX_PROG stage=SELF_VERIFY done=0 total=1\n", 0.10),
+                ("KRUX_PROG stage=SELF_VERIFY done=1 total=1\n", 0.04),
+                ("KRUX_RPC_DONE status=0 minstret=123456\n", 0.00),
+            ],
+            out,
+            (0, 0, 0, 1),
+        ),
+    )
+    res = bridge.sign_shrincs(
+        b"\x11" * 82, b"msg", use_stateful=False, use_flash_store_then_sign=False
+    )
+    assert res.shrincs_sign_ms == 1200
+    assert res.self_verify_ms == 40
+
+    # Hybrid: FORS->SELF_VERIFY=1.00s, SELF_VERIFY->P521=0.05s, P521->DONE=0.70s, teardown=5.0s
+    hyb_out = out + b"\xcd" * 132
+    mocker.patch(
+        "shrincs_poc.device_bridge.subprocess.Popen",
+        side_effect=make_fake_popen(
+            [
+                ("KRUX_PROG stage=FORS done=0 total=10\n", 0.10),
+                ("KRUX_PROG stage=SELF_VERIFY done=0 total=1\n", 1.00),
+                ("KRUX_PROG stage=SELF_VERIFY done=1 total=1\n", 0.05),
+                ("KRUX_PROG stage=P521_SIGN done=0 total=1\n", 0.00),
+                ("KRUX_PROG stage=P521_SIGN done=1 total=1\n", 0.70),
+                ("KRUX_RPC_DONE status=0 minstret=123456\n", 0.00),
+            ],
+            hyb_out,
+            (0, 0, 0, 1),
+        ),
+    )
+    hres = bridge.sign_hybrid_p521(
+        b"\x11" * 82,
+        b"\x22" * 66,
+        b"\x04" + b"\x33" * 132,
+        b"msg",
+        use_stateful=False,
+        use_flash_store_then_sign=False,
+    )
+    assert hres.shrincs_sign_ms == 1000
+    assert hres.self_verify_ms == 50
+    assert hres.p521_sign_ms == 700
+
+
+def test_simulator_pruned_top1_end_to_end_create_sign_backup_and_restore(
+    mocker, tmp_path
+):
+    import json
+    from shrincs_poc.device_bridge import NativeCBridge
+    from shrincs_poc.export import decode_envelope
+    from shrincs_poc.simulator import SimulatorApp
+
+    app = SimulatorApp.__new__(SimulatorApp)
+    app.ctx = mocker.Mock()
+    app.ctx.input.wait_for_button.return_value = "select"
+    app.running = True
+    app.error = None
+    app.logged_in = False
+    app.sd_dir = tmp_path / "sd"
+    app.kef_path = app.sd_dir / "shrincs_key.kef"
+    app.bridge = NativeCBridge()
+    app.key_seckey = None
+    app.key_pubkey = None
+    app.key_p521_priv = None
+    app.key_p521_pub = None
+    app.key_fingerprint = None
+    app.key_bxmss8_cache = None
+    app.key_sl_top_cache = None
+    app.key_prune_top1 = False
+    app.stateful_allowed = False
+    app.leaf_counter = 0
+    app._sign_hybrid = False
+    app._sign_stateful = True
+    app.last_exported_envelope_path = None
+    app.last_message_bytes = b""
+    app.login = mocker.Mock()
+    app.home = mocker.Mock()
+    app.current = app.login
+
+    # 1. Create Pruned Top-1 key -> skips Layer 4 cache, enables stateful leaves
+    assert app.create_key_pruned_top1() == 1
+    assert app.key_prune_top1 is True
+    assert app.key_sl_top_cache is None
+    assert app.key_bxmss8_cache is not None
+    assert app.stateful_allowed is True
+    kg_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Key Ready (Pruned Top-1)" in kg_text
+
+    # 2. Voluntary stateless sign -> verifies, doesn't burn leaf 0, records prune_top1 + grind_trials
+    app._sign_hybrid = False
+    app._sign_stateful = False
+    assert app.load_message_sd() == 0
+    assert app.leaf_counter == 0
+    assert app.stateful_allowed is True
+    sl_env = decode_envelope(app.last_exported_envelope_path.read_bytes())
+    assert len(sl_env.shrincs_sig) == 5777
+    sl_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Signed (Stateless Pruned)" in sl_text
+    sl_meta = json.loads(
+        app.last_exported_envelope_path.with_suffix(".json").read_text(encoding="utf-8")
+    )
+    assert sl_meta["prune_top1"] is True
+    assert sl_meta["grind_trials"] >= 1
+
+    # 3. Backup KEF v20, then restore -> auto-detects prune_top1, stays stateless-only!
+    assert app.backup_key() == 0
+    assert app.load_key() == 1
+    assert app.stateful_allowed is False
+    assert app.key_prune_top1 is True
+    assert app.key_sl_top_cache is None
+    restore_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "Loaded (STATELESS-ONLY)" in restore_text
+    assert "Pruned Top-1 (2^31)" in restore_text
+
+    # 4. Sign stateless after restore and verify with unmodified shrincs_verify
+    app._sign_stateful = False
+    assert app.load_message_sd() == 0
+    assert app.verify_signature() == 0
+    v_text = app.ctx.display.draw_centered_text.call_args[0][0]
+    assert "SHRINCS VALID" in v_text
+    assert "Sig: 5777 B" in v_text
